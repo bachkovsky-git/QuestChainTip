@@ -15,12 +15,15 @@
 ## X-Category: Quests
 
 Locale.lua
+Locale_ruRU.lua
 Core.lua
 Log.lua
 Format.lua
+Skin.lua
 Data.lua
 Tooltip.lua
 ChainWindow.lua
+QuestLogMenu.lua
 # Health.lua  血量数值显示：1.5.26 起停用（常驻扫框体太费），需要时删掉本行即可
 Minimap.lua
 Options.lua

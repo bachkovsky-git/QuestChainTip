@@ -221,10 +221,13 @@ local function GetTipFontString(tip, index, side)
     return _G[name .. (side == "right" and "TextRight" or "TextLeft") .. index]
 end
 
-local function StateText(questId)
+local function StateText(questId, withWord)
     local state = D:GetState(questId)
     local info = STATE_TEXT[state] or STATE_TEXT.unknown
-    return F.Hex(info.r, info.g, info.b, info.text)
+    if not F.StateDot then return F.Hex(info.r, info.g, info.b, info.text) end
+    local dot = F.StateDot(STATE_TEXT[state] and state or "unknown")
+    if withWord then return F.Hex(info.r, info.g, info.b, info.text) .. " " .. dot end
+    return dot
 end
 
 ---"[38] 任务名"，颜色按难度
@@ -269,7 +272,7 @@ local function GetFont()
     if source and source.GetFont then
         local ok, path, size, flags = pcall(source.GetFont, source)
         if ok and path and size then
-            fontPath, fontSize, fontFlags = path, size, flags or ""
+            fontPath, fontSize, fontFlags = path, (F.PanelFontSize and F.PanelFontSize(size) or size), flags or ""
             return fontPath, fontSize, fontFlags
         end
     end
@@ -312,8 +315,7 @@ function T:CreatePanelFrame(name)
     local acc = 0
     panel:SetScript("OnUpdate", function(_, elapsed)
         acc = acc + (elapsed or 0)
-        if acc < 0.03 then return end
-        acc = 0
+        acc = 0 -- local patch: follow the cursor every frame (was throttled to 30 fps)
         if T.panelFollows then pcall(T.FollowCursor, T) end
     end)
 
@@ -374,11 +376,22 @@ end
 
 local function AcquireRow(panel, index)
     local row = panel.rows[index]
-    if row then return row end
+    if row then
+        -- local patch: follow a font size change without /reload
+        local path, size, flags = GetFont()
+        if row.fontSize ~= size then
+            row.fontSize = size
+            SafeCall(row.left, "SetFont", path, size, flags)
+            SafeCall(row.right, "SetFont", path, size, flags)
+            if F.ClearWrapCache then F.ClearWrapCache() end
+        end
+        return row
+    end
 
     row = CreateFrame("Frame", nil, panel)
 
     local path, size, flags = GetFont()
+    row.fontSize = size
     row.left = row:CreateFontString(nil, "ARTWORK")
     SafeCall(row.left, "SetFont", path, size, flags)
     SafeCall(row.left, "SetJustifyH", "LEFT")
@@ -415,10 +428,26 @@ function T:Layout(content, panel)
         local row = AcquireRow(panel, index)
 
         -- 间隔行：只占高度不放文字，用来把区块分开（1.5.34 起的美化）
+        if row.rule then row.rule:Hide() end
         if item.gap then
-            row:Hide()
             row.left:SetText("")
             row.right:SetText("")
+            if item.rule then
+                -- local patch: thin gold line under a section header
+                if not row.rule then
+                    row.rule = row:CreateTexture(nil, "ARTWORK")
+                    row.rule:SetTexture("Interface\\Buttons\\WHITE8X8")
+                    row.rule:SetVertexColor(1, 0.82, 0, 0.35)
+                    row.rule:SetHeight(1)
+                end
+                row.rule:ClearAllPoints()
+                row.rule:SetPoint("TOPLEFT", panel, "TOPLEFT", PAD_X, y - 1)
+                row.rule:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -PAD_X, y - 1)
+                row.rule:Show()
+                row:Show()
+            else
+                row:Hide()
+            end
             y = y - item.gap
         else
         row:Show()
@@ -741,7 +770,8 @@ function T:Build(questId, panel, options)
     ---区块小标题：暗金色 + 前后留白，和正文区分开
     local function addHeader(text)
         if #content > 0 then addGap(7) end
-        addLine(F.Hex(0.78, 0.66, 0.42, text), 1, 1, 1)
+        addLine(F.Hex(1.00, 0.82, 0.00, text), 1, 1, 1)
+        if #content < MAX_ROWS then content[#content + 1] = { left = "", gap = 5, rule = true } end
     end
 
     -- 每个区块单独保护：某一段取数据出错只丢这一段，不至于整块面板消失
@@ -755,11 +785,11 @@ function T:Build(questId, panel, options)
 
     -- 抬头：等级/难度着色 + 当前状态
     section("标题", function()
-        addDouble(QuestTitle(questId), StateText(questId))
+        addDouble(QuestTitle(questId), StateText(questId, true))
         local label = self:CycleLabel()
         if label then
             addLine(F.DIM .. "  " .. L.F("同一点位 %s 个任务（详情窗里可切换）", tostring(#self.cycleList))
-                .. "（" .. label .. "）|r", 1, 1, 1)
+                .. " (" .. label .. ")|r", 1, 1, 1)
         end
     end)
 
@@ -793,7 +823,7 @@ function T:Build(questId, panel, options)
         if type(extras) ~= "table" or #extras == 0 then return end
 
         for _, otherId in ipairs(extras) do
-            addDouble("  " .. F.DIM .. "·|r " .. QuestTitle(otherId), StateText(otherId))
+            addDouble("  " .. F.DIM .. "•|r " .. QuestTitle(otherId), StateText(otherId))
 
             local nextChain = D:BuildChain(otherId, 2)
             if #nextChain > 0 then
@@ -802,7 +832,7 @@ function T:Build(questId, panel, options)
                     if index > 2 then break end
                     names[#names + 1] = QuestTitle(id)
                 end
-                addLine("      " .. F.DIM .. "→|r " .. table.concat(names, F.DIM .. "、|r "), 1, 1, 1)
+                addLine("      " .. F.DIM .. "»|r " .. table.concat(names, F.DIM .. ",|r "), 1, 1, 1)
             end
 
             local prereqs = D:BuildPrerequisiteChain(otherId, 1)
@@ -812,7 +842,7 @@ function T:Build(questId, panel, options)
                     if index > 2 then break end
                     names[#names + 1] = QuestTitle(id)
                 end
-                addLine("      " .. F.DIM .. "←|r " .. table.concat(names, F.DIM .. "、|r "), 1, 1, 1)
+                addLine("      " .. F.DIM .. "«|r " .. table.concat(names, F.DIM .. ",|r "), 1, 1, 1)
             end
         end
         hasContent = true
@@ -831,7 +861,7 @@ function T:Build(questId, panel, options)
         local truncated = false
         for _, paragraph in ipairs(desc) do
             if used >= maxLines then truncated = true break end
-            for _, wrapped in ipairs(F.Wrap(paragraph, "  ", textWidth - 10, nil)) do
+            for _, wrapped in ipairs(F.Wrap(paragraph, "  ", textWidth - 10, AcquireRow(panel, 1).left)) do
                 if used >= maxLines then truncated = true break end
                 addLine(wrapped, 0.84, 0.84, 0.84)
                 used = used + 1
@@ -868,12 +898,8 @@ function T:Build(questId, panel, options)
             addLine("  " .. table.concat(parts, "    "), 1, 1, 1)
         end
 
-        if #items > 0 then
-            local texts = {}
-            for _, item in ipairs(items) do
-                texts[#texts + 1] = item.text
-            end
-            addLine("  " .. table.concat(texts, "   "), 1, 1, 1)
+        for _, item in ipairs(items) do
+            addLine("  " .. (F.ItemWithIcon and F.ItemWithIcon(item) or item.text), 1, 1, 1)
         end
 
         for _, rep in ipairs(reputations) do
@@ -899,7 +925,7 @@ function T:Build(questId, panel, options)
                 right = RewardShort(nextId)
                 if right ~= "" then right = F.DIM .. right .. "|r  " end
             end
-            addDouble("  " .. F.DIM .. "→|r " .. QuestTitle(nextId), right .. StateText(nextId))
+            addDouble("  " .. F.DIM .. "»|r " .. QuestTitle(nextId), right .. StateText(nextId))
         end
         if truncated and not shift then
             addLine(F.DIM .. "  " .. L.F("…（在世界地图上按住 %s 查看完整任务链）", ChainKeyLabel()) .. "|r")
@@ -916,7 +942,7 @@ function T:Build(questId, panel, options)
 
         addHeader(L["前置任务"])
         for _, preId in ipairs(prereqs) do
-            addDouble("  " .. F.DIM .. "←|r " .. QuestTitle(preId), StateText(preId))
+            addDouble("  " .. F.DIM .. "«|r " .. QuestTitle(preId), StateText(preId))
         end
     end)
 
@@ -3155,7 +3181,8 @@ function T:Enable()
                             local dx, dy = cx - px, cy - py
                             near = (dx * dx + dy * dy) < (200 * 200)
                         end
-                        if near and type(owner.GetScript) == "function" then
+                        -- local patch: only bring Questie's tooltip back if the cursor really is on the icon
+                        if near and IsHovered(owner) and type(owner.GetScript) == "function" then
                             local onEnter = owner:GetScript("OnEnter")
                             if type(onEnter) == "function" then pcall(onEnter, owner) end
                         end

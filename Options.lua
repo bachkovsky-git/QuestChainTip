@@ -109,7 +109,7 @@ local function NewStepper(parent, label, key, minValue, maxValue, labelX, y, but
     minus:SetSize(22, 22)
     minus:SetPoint("TOPLEFT", parent, "TOPLEFT", buttonX or 310, y)
     minus:SetNormalFontObject(GameFontNormal)
-    minus:SetText("−")
+    minus:SetText("-")
 
     local value = parent:CreateFontString(nil, "ARTWORK")
     value:SetFontObject(GameFontHighlight)
@@ -262,7 +262,7 @@ local function CreatePanel()
     local frame = CreateFrame("Frame", PANEL_NAME, UIParent, backdropTemplate)
     -- 比最初高 190px：多了两个快捷键、两行宽度和小地图图标，
     -- 底部按钮和提示语不能被挤到一起（1.5.26 去掉血量那两行，矮了 60px）
-    frame:SetSize(WIDTH, 670)
+    frame:SetSize(WIDTH, 730)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
     frame:SetMovable(true)
@@ -471,6 +471,9 @@ local function CreatePanel()
     NewStepper(frame, L["描述最多行数"], "descLines", 1, 12, 200, y + 3)
     y = y - ROW
 
+    NewStepper(frame, L["Panel font size"], "fontDelta", -4, 10, 40, y + 3)
+    y = y - ROW
+
     NewCheck(frame, L["显示任务奖励（经验/金钱/物品/声望）"], "showRewards", 22, y)
     y = y - ROW
 
@@ -484,6 +487,9 @@ local function CreatePanel()
     y = y - ROW
 
     NewStepper(frame, L["详情窗最多显示环数"], "chainDepthShift", 1, 40, 40, y + 3)
+    y = y - ROW
+
+    NewStepper(frame, L["Description lines (window)"], "windowDescLines", 1, 40, 40, y + 3)
     y = y - ROW
 
     NewCheck(frame, L["显示前置任务"], "showPrereq", 22, y)

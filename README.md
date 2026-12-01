@@ -1,5 +1,7 @@
 # 任务链提示 / Quest Chain Tip
 
+> Fork with a native quest-dialog look, Russian locale and hover fixes: see [README.ru.md](README.ru.md).
+
 一个给《魔兽世界》怀旧服用的任务插件：**悬停任务时，把任务描述、奖励、以及整条后续任务链都显示出来——包括你已经接取、正在做的任务。**
 
 Questie 只对「可接」的任务显示描述、奖励和后续链；已经接下的任务，鼠标移上去只有完成条件。这个插件补的就是这块空白。

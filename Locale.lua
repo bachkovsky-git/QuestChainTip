@@ -19,7 +19,7 @@ QCT.Locale = L
 local FALLBACK = "enUS"
 
 local function Normalize(loc)
-    if loc == "zhCN" or loc == "zhTW" or loc == "enUS" then return loc end
+    if loc == "zhCN" or loc == "zhTW" or loc == "enUS" or loc == "ruRU" then return loc end
     if type(loc) == "string" and loc:sub(1, 2) == "en" then return "enUS" end
     return FALLBACK
 end
@@ -454,6 +454,11 @@ local PACKS = {
     -- zhCN 没有表：key 就是简体原文，查不到直接返回 key 自身
 }
 
+---Local patch: extra language packs register here; missing keys fall back to English.
+function L.AddPack(loc, pack)
+    PACKS[loc] = setmetatable(pack, { __index = enUS })
+end
+
 local function Lookup(key)
     if type(key) ~= "string" then return key end
     local pack = PACKS[current]
@@ -504,4 +509,4 @@ function L.Pack(loc)
     return PACKS[Normalize(loc)]
 end
 
-L.LANGUAGES = { "zhCN", "zhTW", "enUS" }
+L.LANGUAGES = { "zhCN", "zhTW", "enUS", "ruRU" }

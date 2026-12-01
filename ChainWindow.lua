@@ -1,10 +1,17 @@
 --[[
-任务链详情窗：在世界地图上按住 Shift 时弹出，把整条任务链上每个任务的
-完成条件 / 奖励 / 任务详情 / 在哪接 / 在哪交 / 是否副本任务 全部列出来。
+Quest chain window, restyled to look like the game's own quest dialog
+(local overlay over the stock ChainWindow.lua of Quest Chain Tip).
 
-仍然遵守本插件的两条铁律：
-1. 不碰 GameTooltip（避免闪烁），也绝不读 tooltip 文本（secret value 会抛错）。
-2. 自绘 Frame，不用 GameTooltipTemplate 之类的模板帧。
+Look: ButtonFrameTemplate (metal border, title bar, close button, book portrait),
+quest parchment inside the inset, native scroll bar, QuestTitleFont / QuestFont text,
+quest reward buttons with icons, a timeline with quest markers down the left side.
+
+Public surface kept identical to the stock file (other files call it):
+  W:Open / Close / IsShown / Toggle / Render / ResolveWidth / ApplyWidth / SetTabs,
+  fields frame, questId, fromMap, userMoved, showCompleted.
+
+Every Blizzard template is created through pcall with a plain fallback, so a client
+that lacks one of them still gets a working (just less decorated) window.
 ]]
 
 local ADDON, ns = ...
@@ -17,134 +24,226 @@ local W = {}
 QCT.Window = W
 
 local WINDOW_NAME = "QuestChainTipWindow"
-local DEFAULT_WIDTH, HEIGHT = 580, 640
+
+local DEFAULT_WIDTH, DEFAULT_HEIGHT = 580, 640
 local MIN_WIDTH, MAX_WIDTH = 420, 900
-local PAD = 16
-local TITLE_HEIGHT = 30
-local SCROLLBAR_WIDTH = 8
+local MIN_HEIGHT, MAX_HEIGHT = 360, 1100
+local ATTIC = 60            -- strip between the title bar and the parchment
+local GUTTER = 34           -- left column of the parchment that holds the timeline
+local RIGHT_PAD = 12
+local SCROLL_PAD_LEFT, SCROLL_PAD_RIGHT = 8, 26
+local LINE_GAP = 3
+local BLOCK_PAD = 8
+local ITEM_W, ITEM_H, ITEM_GAP = 147, 41, 6
+local DEFAULT_DESC_LINES = 8
+local MAX_OBJECTIVES = 12
 
--- 当前实际宽度。原来写死 580，任务描述和奖励物品名经常被迫折行；
--- 现在由配置决定（设置里「详情窗宽度」，默认按屏幕宽度自适应）。
-local width = DEFAULT_WIDTH
-local contentWidth = DEFAULT_WIDTH - PAD * 2 - SCROLLBAR_WIDTH - 8
+local width, height = DEFAULT_WIDTH, DEFAULT_HEIGHT
+local contentWidth = DEFAULT_WIDTH - 10 - SCROLL_PAD_LEFT - SCROLL_PAD_RIGHT
 
-local LINE_GAP = 2
-local BLOCK_GAP = 10
-local MAX_DESC_LINES = 8
-local MAX_OBJECTIVE_LINES = 8
+-- Colours picked for dark text on parchment.
+local INK = { 0.00, 0.00, 0.00 }
+local LABEL = { 0.30, 0.18, 0.00 }
+local FAINT = { 0.38, 0.30, 0.20 }
+local REP = { 0.10, 0.25, 0.60 }
 
-local INDENT = "    "
-
-local STATE_TEXT = {
-    active = { text = L["进行中"], r = 1.00, g = 0.82, b = 0.00 },
-    completed = { text = L["已完成"], r = 0.55, g = 0.55, b = 0.55 },
-    available = { text = L["可接"], r = 0.25, g = 1.00, b = 0.25 },
-    locked = { text = L["条件不足"], r = 0.90, g = 0.40, b = 0.40 },
-    unknown = { text = L["未知"], r = 0.60, g = 0.60, b = 0.60 },
+local STATE = {
+    active = { text = L["进行中"], r = 0.55, g = 0.33, b = 0.00, icon = "Interface\\GossipFrame\\ActiveQuestIcon" },
+    completed = { text = L["已完成"], r = 0.33, g = 0.33, b = 0.33, icon = "Interface\\RaidFrame\\ReadyCheck-Ready" },
+    available = { text = L["可接"], r = 0.05, g = 0.40, b = 0.05, icon = "Interface\\GossipFrame\\AvailableQuestIcon" },
+    locked = { text = L["条件不足"], r = 0.60, g = 0.10, b = 0.10, icon = "Interface\\GossipFrame\\AvailableQuestIcon", grey = true },
+    unknown = { text = L["未知"], r = 0.40, g = 0.40, b = 0.40, icon = "Interface\\GossipFrame\\IncompleteQuestIcon" },
 }
 
-local KIND_TEXT = {
-    prereq = { text = L["前置"], r = 0.60, g = 0.60, b = 0.60 },
-    current = { text = L["当前"], r = 1.00, g = 0.82, b = 0.00 },
-    next = { text = L["后续"], r = 0.35, g = 0.85, b = 1.00 },
+local KIND = {
+    prereq = L["前置"],
+    current = L["当前"],
+    next = L["后续"],
 }
 
 --------------------------------------------------------------------------------
--- 小工具
+-- Helpers
 --------------------------------------------------------------------------------
 
-local fontPath, fontSize, fontFlags
+local function Hex(c, text)
+    return F.Hex(c[1], c[2], c[3], text)
+end
 
-local function GetFont()
-    if fontPath then return fontPath, fontSize, fontFlags end
+local function FontObject(name, fallback)
+    return _G[name] or _G[fallback or "GameFontNormal"] or _G.GameFontNormal
+end
 
-    local source = _G["GameTooltipTextLeft1"]
-    if source and source.GetFont then
-        local ok, path, size, flags = pcall(source.GetFont, source)
-        if ok and path and size then
-            fontPath, fontSize, fontFlags = path, size, flags or ""
-            return fontPath, fontSize, fontFlags
-        end
+local function TryCreate(frameType, name, parent, template)
+    local ok, frame = pcall(CreateFrame, frameType, name, parent, template)
+    if ok and frame then return frame end
+    return nil
+end
+
+local function DescLines()
+    local value = tonumber(QCT.db and QCT.db.windowDescLines)
+    if not value then return DEFAULT_DESC_LINES end
+    if value < 1 then return 1 end
+    if value > 40 then return 40 end
+    return math.floor(value)
+end
+
+local function ItemInfo(itemID)
+    local fn = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+    if type(fn) ~= "function" then return nil end
+    local ok, name, link, quality = pcall(fn, itemID)
+    if ok then return name, link, quality end
+    return nil
+end
+
+local function ItemIcon(itemID)
+    local fn = (_G.C_Item and _G.C_Item.GetItemIconByID) or _G.GetItemIcon
+    if type(fn) == "function" then
+        local ok, icon = pcall(fn, itemID)
+        if ok and icon then return icon end
     end
-    fontPath, fontSize, fontFlags = "Fonts\\ARKai_T.ttf", 12, ""
-    return fontPath, fontSize, fontFlags
+    return "Interface\\Icons\\INV_Misc_QuestionMark"
 end
 
-local function StateLine(state)
-    local info = STATE_TEXT[state] or STATE_TEXT.unknown
-    return F.Hex(info.r, info.g, info.b, info.text)
+local function QualityColor(quality)
+    if type(quality) ~= "number" then return 1, 1, 1 end
+    local colors = _G.ITEM_QUALITY_COLORS
+    local entry = colors and colors[quality]
+    if entry and entry.r then return entry.r, entry.g, entry.b end
+    return 1, 1, 1
 end
 
-local function KindTag(kind)
-    local info = KIND_TEXT[kind] or KIND_TEXT.next
-    return F.Hex(info.r, info.g, info.b, "[" .. info.text .. "]")
+---Split what Data.lua gives us ("|c..|Hitem:123..|h[Name]|h|rx3" or "[Name]") into parts.
+local function ItemParts(item)
+    local text = (type(item) == "table" and item.text) or ""
+    local itemID = (type(item) == "table" and tonumber(item.itemID)) or tonumber(text:match("|Hitem:(%d+)"))
+    local name = text:match("%[(.-)%]")
+    local count = tonumber(text:match("x(%d+)%s*$"))
+    local link, quality
+    if itemID then
+        local infoName, infoLink, infoQuality = ItemInfo(itemID)
+        name = infoName or name
+        link = infoLink
+        quality = infoQuality
+    end
+    if not link then
+        link = text:match("(|c.-|Hitem:.-|h.-|h|r)") or (itemID and ("item:" .. itemID)) or nil
+    end
+    return itemID, name or "?", count, link, quality
+end
+
+local function StateInfo(state)
+    return STATE[state] or STATE.unknown
 end
 
 --------------------------------------------------------------------------------
--- 宽度
+-- Size
 --------------------------------------------------------------------------------
 
----把配置里的宽度解析成实际像素。
----"AUTO"（默认）按屏幕宽度的 44% 算：1080p 下约 760，窗口够宽又不至于顶满屏幕。
+local function ScreenSize()
+    local w, h = 1280, 768
+    if UIParent and type(UIParent.GetWidth) == "function" then
+        local ok, value = pcall(UIParent.GetWidth, UIParent)
+        if ok and tonumber(value) and value > 200 then w = value end
+        local ok2, value2 = pcall(UIParent.GetHeight, UIParent)
+        if ok2 and tonumber(value2) and value2 > 200 then h = value2 end
+    end
+    return w, h
+end
+
+---Width from the settings ("AUTO" = 44% of the screen), height from the last manual resize.
 ---@return number
 function W:ResolveWidth()
+    local screenW, screenH = ScreenSize()
     local value = QCT.db and QCT.db.windowWidth
-    local screen = 1280
-    if UIParent and type(UIParent.GetWidth) == "function" then
-        local ok, w = pcall(UIParent.GetWidth, UIParent)
-        if ok and tonumber(w) and w > 200 then screen = w end
-    end
 
     local result
     if value == "AUTO" or value == nil or value == 0 then
-        result = math.floor(screen * 0.44)
+        result = math.floor(screenW * 0.44)
     else
         result = tonumber(value) or DEFAULT_WIDTH
     end
     if result < MIN_WIDTH then result = MIN_WIDTH end
     if result > MAX_WIDTH then result = MAX_WIDTH end
-
     width = result
-    contentWidth = width - PAD * 2 - SCROLLBAR_WIDTH - 8
+
+    local h = tonumber(QCT.db and QCT.db.windowHeight) or DEFAULT_HEIGHT
+    if h > screenH - 60 then h = screenH - 60 end
+    if h < MIN_HEIGHT then h = MIN_HEIGHT end
+    if h > MAX_HEIGHT then h = MAX_HEIGHT end
+    height = h
+
+    contentWidth = width - 10 - SCROLL_PAD_LEFT - SCROLL_PAD_RIGHT
     return width
 end
 
----把宽度应用到已建好的控件上；窗口正开着就按新宽度重排一次
 function W:ApplyWidth()
     local newWidth = self:ResolveWidth()
     if not self.frame then return newWidth end
-    self.frame:SetSize(newWidth, HEIGHT)
+    self.frame:SetSize(newWidth, height)
     if self.content then self.content:SetWidth(contentWidth) end
     if self.questId and self:IsShown() then
         local ok, err = pcall(self.Render, self, self.questId)
-        if not ok then QCT.Log:Add("window", "改宽后重排失败:", tostring(err)) end
+        if not ok then QCT.Log:Add("window", "re-layout after width change failed:", tostring(err)) end
     end
     return newWidth
 end
 
+---Re-flow the text for the size the frame has right now (used while dragging the grip).
+function W:Reflow(keepScroll)
+    local frame = self.frame
+    if not frame then return end
+    local w = frame:GetWidth() or width
+    local h = frame:GetHeight() or height
+    if w < MIN_WIDTH then w = MIN_WIDTH end
+    width, height = w, h
+    contentWidth = width - 10 - SCROLL_PAD_LEFT - SCROLL_PAD_RIGHT
+    if self.content then self.content:SetWidth(contentWidth) end
+    if not self.questId then return end
+
+    local offset = keepScroll and self.scroll and self.scroll:GetVerticalScroll() or 0
+    local ok, err = pcall(self.Render, self, self.questId)
+    if not ok then
+        QCT.Log:Add("window", "reflow failed:", tostring(err))
+        return
+    end
+    pcall(self.SetTabs, self, self.tabList, self.questId)
+    if keepScroll then self:ScrollTo(offset) end
+end
+
 --------------------------------------------------------------------------------
--- 创建
+-- Frame
 --------------------------------------------------------------------------------
 
-local function MakeBackdrop(frame)
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+local function PlainBackdrop(frame)
     if frame.SetBackdrop then
         frame:SetBackdrop({
-            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
             tile = true,
-            tileSize = 16,
-            edgeSize = 16,
-            insets = { left = 4, right = 4, top = 4, bottom = 4 },
+            tileSize = 32,
+            edgeSize = 32,
+            insets = { left = 11, right = 12, top = 12, bottom = 11 },
         })
-        frame:SetBackdropColor(0.04, 0.04, 0.05, 0.96)
-        frame:SetBackdropBorderColor(0.55, 0.55, 0.55, 1)
         return
     end
     local background = frame:CreateTexture(nil, "BACKGROUND")
-    background:SetTexture("Interface\\Tooltips\\UI-Tooltip-Background")
+    background:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Background")
     background:SetAllPoints()
-    background:SetVertexColor(0.04, 0.04, 0.05, 0.96)
+end
+
+local function SetParchment(texture)
+    local done = false
+    if texture.SetAtlas and _G.C_Texture and type(_G.C_Texture.GetAtlasInfo) == "function" then
+        local ok, info = pcall(_G.C_Texture.GetAtlasInfo, "QuestBG-Parchment")
+        if ok and info then
+            done = pcall(texture.SetAtlas, texture, "QuestBG-Parchment")
+        end
+    end
+    if not done then
+        -- Same art by file: the parchment sits in the top-left of QuestBG (512x512).
+        texture:SetTexture("Interface\\QuestFrame\\QuestBG")
+        texture:SetTexCoord(0, 0.5859, 0, 0.6543)
+    end
 end
 
 function W:Create()
@@ -152,9 +251,15 @@ function W:Create()
 
     self:ResolveWidth()
 
-    local template = BackdropTemplateMixin and "BackdropTemplate" or nil
-    local frame = CreateFrame("Frame", WINDOW_NAME, UIParent, template)
-    frame:SetSize(width, HEIGHT)
+    local frame = TryCreate("Frame", WINDOW_NAME, UIParent, "ButtonFrameTemplate")
+    local native = frame ~= nil
+    if not frame then
+        frame = CreateFrame("Frame", WINDOW_NAME, UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        PlainBackdrop(frame)
+    end
+    self.native = native
+
+    frame:SetSize(width, height)
     frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
     frame:SetFrameStrata("DIALOG")
     frame:SetToplevel(true)
@@ -167,135 +272,114 @@ function W:Create()
         self:StartMoving()
     end)
     frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
-    MakeBackdrop(frame)
     frame:Hide()
-
     self.frame = frame
 
-    -- 标题栏（可拖动）
+    -- Title bar, close button, book portrait.
+    local windowTitle = L["Quest chain"]
+    if native then
+        if frame.SetTitle then
+            pcall(frame.SetTitle, frame, windowTitle)
+        elseif frame.TitleContainer and frame.TitleContainer.TitleText then
+            frame.TitleContainer.TitleText:SetText(windowTitle)
+        end
+        -- Same trick as the game's own quest popup: the book is a plain texture under the portrait ring.
+        local book = frame:CreateTexture(nil, "OVERLAY", nil, -1)
+        book:SetTexture("Interface\\QuestFrame\\UI-QuestLog-BookIcon")
+        book:SetSize(64, 64)
+        book:SetPoint("TOPLEFT", frame, "TOPLEFT", -6, 7)
+        if frame.CloseButton then
+            frame.CloseButton:SetScript("OnClick", function() W:Close() end)
+        end
+    else
+        local caption = frame:CreateFontString(nil, "OVERLAY")
+        caption:SetFontObject(FontObject("GameFontNormal"))
+        caption:SetPoint("TOP", frame, "TOP", 0, -16)
+        caption:SetText(windowTitle)
+        local close = TryCreate("Button", nil, frame, "UIPanelCloseButton")
+        if close then
+            close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -6)
+            close:SetScript("OnClick", function() W:Close() end)
+        end
+    end
+
+    -- Inset: the area the parchment and the text live in.
+    local inset = native and frame.Inset or nil
+    if not inset then
+        inset = CreateFrame("Frame", nil, frame)
+        inset:SetPoint("TOPLEFT", frame, "TOPLEFT", 14, -ATTIC)
+        inset:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -14, 40)
+    end
+    self.inset = inset
+    self.insetLeft = native and 4 or 14
+
+    local parchment = inset:CreateTexture(nil, "BACKGROUND", nil, 1)
+    parchment:SetPoint("TOPLEFT", inset, "TOPLEFT", 3, -2)
+    parchment:SetPoint("BOTTOMRIGHT", inset, "BOTTOMRIGHT", -3, 2)
+    SetParchment(parchment)
+    self.parchment = parchment
+
+    -- Strip above the parchment: which chain this is + how many links.
     local title = frame:CreateFontString(nil, "OVERLAY")
-    local path, size, flags = GetFont()
-    title:SetFont(path, size + 2, flags)
-    title:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, -10)
+    title:SetFontObject(FontObject("GameFontHighlight"))
     title:SetJustifyH("LEFT")
-    title:SetTextColor(1, 0.82, 0.2)
+    title:SetWordWrap(false)
     self.title = title
+    self.titleLeft = native and 66 or 18
 
-    -- 关闭按钮（自绘，避免模板缺失）
-    local close = CreateFrame("Button", nil, frame)
-    close:SetSize(22, 22)
-    close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -8, -8)
-    local closeBg = close:CreateTexture(nil, "BACKGROUND")
-    closeBg:SetAllPoints()
-    closeBg:SetTexture("Interface\\Buttons\\WHITE8X8")
-    closeBg:SetVertexColor(0.35, 0.1, 0.1, 0.9)
-    local closeText = close:CreateFontString(nil, "OVERLAY")
-    closeText:SetFont(path, size + 3, flags)
-    closeText:SetPoint("CENTER")
-    closeText:SetText("×")
-    closeText:SetTextColor(1, 0.9, 0.9)
-    close:SetScript("OnClick", function() W:Close() end)
-    close:SetScript("OnEnter", function()
-        closeBg:SetVertexColor(0.65, 0.15, 0.15, 1)
-    end)
-    close:SetScript("OnLeave", function()
-        closeBg:SetVertexColor(0.35, 0.1, 0.1, 0.9)
-    end)
-    self.close = close
-
-    -- 「显示已完成 / 隐藏已完成」切换按钮（右上，关闭键左边）
-    local toggle = CreateFrame("Button", nil, frame)
-    toggle:SetSize(104, 20)
-    toggle:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -36, -9)
-    local toggleBg = toggle:CreateTexture(nil, "BACKGROUND")
-    toggleBg:SetAllPoints()
-    toggleBg:SetTexture("Interface\\Buttons\\WHITE8X8")
-    toggleBg:SetVertexColor(0.16, 0.16, 0.2, 0.95)
-    local toggleLabel = toggle:CreateFontString(nil, "OVERLAY")
-    toggleLabel:SetFont(path, size - 1, flags)
-    toggleLabel:SetPoint("CENTER")
-    toggleLabel:SetTextColor(0.85, 0.85, 0.85)
-    toggle:SetScript("OnClick", function() W:ToggleShowCompleted() end)
-    toggle:SetScript("OnEnter", function()
-        toggleBg:SetVertexColor(0.28, 0.28, 0.34, 1)
-    end)
-    toggle:SetScript("OnLeave", function()
-        toggleBg:SetVertexColor(0.16, 0.16, 0.2, 0.95)
-    end)
-    self.completedToggle = toggle
-    self.completedLabel = toggleLabel
-
-    -- 分隔线
-    local divider = frame:CreateTexture(nil, "ARTWORK")
-    divider:SetTexture("Interface\\Buttons\\WHITE8X8")
-    divider:SetVertexColor(0.4, 0.4, 0.4, 0.8)
-    divider:SetHeight(1)
-    divider:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, -(TITLE_HEIGHT + 4))
-    divider:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, -(TITLE_HEIGHT + 4))
-    self.divider = divider
-
-    -- 滚动区
-    local scroll = CreateFrame("ScrollFrame", WINDOW_NAME .. "Scroll", frame)
-    scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, -(TITLE_HEIGHT + 12))
-    scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -(PAD + SCROLLBAR_WIDTH + 6), PAD)
-    scroll:EnableMouse(true)
-    scroll:EnableMouseWheel(true)
-    scroll:SetScript("OnMouseWheel", function(_, delta)
-        W:Scroll(delta)
-    end)
-    scroll:SetScript("OnSizeChanged", function()
-        W:UpdateScrollbar()
-    end)
+    -- Scroll area with the native scroll bar.
+    local scroll = TryCreate("ScrollFrame", WINDOW_NAME .. "Scroll", frame, "ScrollFrameTemplate")
+    if scroll then
+        self.nativeScroll = true
+        if scroll.ScrollBar then
+            scroll.ScrollBar:ClearAllPoints()
+            scroll.ScrollBar:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 7, -4)
+            scroll.ScrollBar:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 7, 4)
+            if scroll.ScrollBar.SetHideIfUnscrollable then
+                pcall(scroll.ScrollBar.SetHideIfUnscrollable, scroll.ScrollBar, true)
+            end
+        end
+        -- Quest blocks are tall: two default wheel steps per notch.
+        if scroll.SetPanExtent then pcall(scroll.SetPanExtent, scroll, 60) end
+    else
+        scroll = CreateFrame("ScrollFrame", WINDOW_NAME .. "Scroll", frame)
+        scroll:EnableMouseWheel(true)
+        scroll:SetScript("OnMouseWheel", function(_, delta) W:Scroll(delta) end)
+    end
+    scroll:SetPoint("TOPLEFT", inset, "TOPLEFT", SCROLL_PAD_LEFT, -6)
+    scroll:SetPoint("BOTTOMRIGHT", inset, "BOTTOMRIGHT", -SCROLL_PAD_RIGHT, 6)
     self.scroll = scroll
 
     local content = CreateFrame("Frame", nil, scroll)
     content:SetSize(contentWidth, 100)
-    content:SetPoint("TOPLEFT", scroll, "TOPLEFT", 0, 0)
-    -- 必须开启鼠标：否则行里的物品链接（|Hitem:...|h）收不到悬停事件
-    content:EnableMouse(true)
-    content:EnableMouseWheel(true)
-    content:SetScript("OnMouseWheel", function(_, delta) W:Scroll(delta) end)
     scroll:SetScrollChild(content)
     self.content = content
-    self:AttachItemLinks(content)
 
-    -- 自绘滚动条
-    local track = frame:CreateTexture(nil, "BACKGROUND")
-    track:SetTexture("Interface\\Buttons\\WHITE8X8")
-    track:SetVertexColor(0.15, 0.15, 0.15, 0.8)
-    track:SetWidth(SCROLLBAR_WIDTH)
-    track:SetPoint("TOPLEFT", scroll, "TOPRIGHT", 6, 0)
-    track:SetPoint("BOTTOMLEFT", scroll, "BOTTOMRIGHT", 6, 0)
-    self.track = track
+    -- Bottom bar: "show completed" toggle on the left, resize grip in the corner.
+    local toggle = TryCreate("Button", nil, frame, "UIPanelButtonTemplate")
+    if not toggle then
+        toggle = CreateFrame("Button", nil, frame)
+        toggle:SetNormalFontObject(FontObject("GameFontNormal"))
+        toggle:SetHighlightFontObject(FontObject("GameFontHighlight"))
+    end
+    toggle:SetSize(170, 22)
+    toggle:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", native and 6 or 16, native and 4 or 14)
+    toggle:SetScript("OnClick", function() W:ToggleShowCompleted() end)
+    self.completedToggle = toggle
 
-    local thumb = CreateFrame("Button", nil, frame)
-    thumb:SetWidth(SCROLLBAR_WIDTH)
-    thumb:SetHeight(40)
-    local thumbTexture = thumb:CreateTexture(nil, "ARTWORK")
-    thumbTexture:SetAllPoints()
-    thumbTexture:SetTexture("Interface\\Buttons\\WHITE8X8")
-    thumbTexture:SetVertexColor(0.55, 0.55, 0.55, 0.95)
-    thumb:SetPoint("TOPLEFT", track, "TOPLEFT", 0, 0)
-    thumb:EnableMouse(true)
-    thumb:SetScript("OnMouseDown", function(self)
-        self.dragging = true
-        local _, cursorY = GetCursorPosition()
-        self.startCursorY = cursorY / UIParent:GetEffectiveScale()
-        self.startScroll = scroll:GetVerticalScroll() or 0
-    end)
-    thumb:SetScript("OnMouseUp", function(self) self.dragging = false end)
-    thumb:SetScript("OnUpdate", function(self)
-        if not self.dragging then return end
-        local _, cursorY = GetCursorPosition()
-        cursorY = cursorY / UIParent:GetEffectiveScale()
-        local travel = math.max(1, (self.trackHeight or 100) - self:GetHeight())
-        local ratio = (self.startCursorY - cursorY) / travel
-        W:ScrollTo((self.startScroll or 0) + ratio * (self.maxScroll or 0))
-    end)
-    self.thumb = thumb
+    local hint = frame:CreateFontString(nil, "OVERLAY")
+    hint:SetFontObject(FontObject("GameFontDisableSmall", "GameFontNormalSmall"))
+    hint:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", native and -26 or -34, native and 9 or 19)
+    hint:SetJustifyH("RIGHT")
+    hint:SetWordWrap(false)
+    hint:SetText(L["Drag the corner to resize"])
+    self.hint = hint
 
-    self.rows = {}
-    self.dividers = {}
+    self:CreateGrip(frame, native)
+
+    self.texts = {}
+    self.textures = {}
+    self.items = {}
 
     if UISpecialFrames then
         local found = false
@@ -305,15 +389,81 @@ function W:Create()
         if not found then table.insert(UISpecialFrames, WINDOW_NAME) end
     end
 
+    self:LayoutAttic(1, false)
     return frame
 end
 
+function W:CreateGrip(frame, native)
+    if type(frame.SetResizable) ~= "function" then return end
+    pcall(frame.SetResizable, frame, true)
+    if type(frame.SetResizeBounds) == "function" then
+        pcall(frame.SetResizeBounds, frame, MIN_WIDTH, MIN_HEIGHT, MAX_WIDTH, MAX_HEIGHT)
+    end
+
+    local lastReflow = 0
+    local function live()
+        local now = (type(GetTime) == "function" and GetTime()) or 0
+        if now - lastReflow < 0.08 then return end
+        lastReflow = now
+        W:Reflow(true)
+    end
+    local function done()
+        W.userMoved = true
+        W:Reflow(true)
+        if QCT.db and W.frame then
+            QCT.db.windowWidth = math.floor((W.frame:GetWidth() or width) + 0.5)
+            QCT.db.windowHeight = math.floor((W.frame:GetHeight() or height) + 0.5)
+        end
+    end
+
+    local grip = TryCreate("Button", nil, frame, "PanelResizeButtonTemplate")
+    if grip and type(grip.Init) == "function" then
+        grip:Init(frame, MIN_WIDTH, MIN_HEIGHT, MAX_WIDTH, MAX_HEIGHT)
+        if grip.SetOnResizeCallback then grip:SetOnResizeCallback(live) end
+        if grip.SetOnResizeStoppedCallback then grip:SetOnResizeStoppedCallback(done) end
+    else
+        grip = grip or CreateFrame("Button", nil, frame)
+        grip:SetSize(16, 16)
+        grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+        grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+        grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+        grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+        grip:SetScript("OnMouseUp", function()
+            frame:StopMovingOrSizing()
+            done()
+        end)
+        frame:SetScript("OnSizeChanged", live)
+    end
+    grip:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", native and -5 or -12, native and 5 or 12)
+    grip:SetFrameLevel((frame:GetFrameLevel() or 1) + 20)
+    self.grip = grip
+end
+
+---Position the chain name (and make room for tab rows) in the strip above the parchment.
+function W:LayoutAttic(tabRows, hasTabs)
+    local frame = self.frame
+    if not frame then return end
+    local rows = hasTabs and (tabRows or 1) or 0
+    local attic = ATTIC + math.max(0, rows - 1) * 20
+
+    self.inset:ClearAllPoints()
+    self.inset:SetPoint("TOPLEFT", frame, "TOPLEFT", self.insetLeft, -attic)
+    if self.native then
+        self.inset:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -6, 26)
+    else
+        self.inset:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -14, 40)
+    end
+
+    self.title:ClearAllPoints()
+    local titleY = hasTabs and -25 or -34
+    self.title:SetPoint("TOPLEFT", frame, "TOPLEFT", self.titleLeft, titleY)
+    self.title:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -16, titleY)
+end
+
 --------------------------------------------------------------------------------
--- 行
+-- Item tooltip
 --------------------------------------------------------------------------------
 
----行里的物品链接（|Hitem:...|h[name]|h）悬停时弹物品提示、点击打开物品。
----用 GameTooltip（和 RXPGuides 一样）而不是 ItemRefTooltip：本客户端实测这条路可用。
 local function ItemTipFrame()
     return _G.GameTooltip or _G.ItemRefTooltip
 end
@@ -327,7 +477,6 @@ end
 function W:HideItemTip(owner)
     local tip = ItemTipFrame()
     if not tip then return end
-    -- 只关自己开的那个，别把别人（任务提示）的 tooltip 关掉
     local sameOwner = true
     if owner and type(tip.GetOwner) == "function" then
         local ok, current = pcall(tip.GetOwner, tip)
@@ -338,278 +487,338 @@ function W:HideItemTip(owner)
     end
 end
 
----注意两件事：
----1) 超链接脚本只能挂在 **Frame** 上，FontString 是 Region，没有脚本能力
----   （挂上去会报 "script type not supported by this object"）。
----2) Frame 默认**不处理超链接**，必须 SetHyperlinksEnabled(true)，
----   否则 OnHyperlinkEnter/Leave/Click 一次都不会触发。
----所以统一挂在内容帧上，由它接住内部所有行里的链接事件。
----@param frame table
-function W:AttachItemLinks(frame)
-    if not frame or frame.qctLinks then return end
-    frame.qctLinks = true
-
-    local hasHyperlinks = type(frame.SetHyperlinksEnabled) == "function"
-    if hasHyperlinks then
-        local ok, err = pcall(frame.SetHyperlinksEnabled, frame, true)
-        if not ok then
-            hasHyperlinks = false
-            if QCT.Log then QCT.Log:Add("error", "SetHyperlinksEnabled 失败:", tostring(err)) end
-        end
+local function ShowItemTip(button)
+    local tip = ItemTipFrame()
+    if not tip or IsForbidden(tip) or not button.itemLink then return end
+    tip:SetOwner(button, "ANCHOR_RIGHT")
+    local ok = pcall(tip.SetHyperlink, tip, button.itemLink)
+    if not ok then
+        tip:Hide()
+        return
     end
-    if QCT.Log then
-        QCT.Log:Add("window", "超链接支持 | SetHyperlinksEnabled:", hasHyperlinks and "有" or "没有",
-            "| GameTooltip:", type(_G.GameTooltip),
-            "| ItemRefTooltip:", type(_G.ItemRefTooltip))
-    end
-
-    local function setScript(event, handler)
-        -- 万一某个客户端连这个脚本类型都不支持，也不能让窗口渲染整体崩掉
-        local ok, err = pcall(frame.SetScript, frame, event, handler)
-        if not ok and QCT.Log then
-            QCT.Log:Add("error", "挂超链接脚本失败:", event, "|", tostring(err))
-        end
-    end
-
-    setScript("OnHyperlinkEnter", function(self, link)
-        if QCT.Log then QCT.Log:Add("window", "超链接悬停:", tostring(link)) end
-        local tip = ItemTipFrame()
-        if not tip or IsForbidden(tip) or not link then return end
-        tip:SetOwner(self, "ANCHOR_CURSOR")
-        tip:SetHyperlink(link)
-        -- 详情窗是 DIALOG 层，会压在物品提示上面（玩家反馈「任务描述遮挡了物品信息」，
-        -- 表现是物品名和属性被窗口盖掉、只剩几个字露出来）。
-        -- 这里把物品提示顶到 TOOLTIP 层最高级：物品信息永远可见，代价是它会盖住窗口一角。
-        if type(tip.SetFrameStrata) == "function" then
-            pcall(tip.SetFrameStrata, tip, "TOOLTIP")
-        end
-        if type(tip.SetFrameLevel) == "function" then
-            pcall(tip.SetFrameLevel, tip, 900)
-        end
-        tip:Show()
-    end)
-
-    setScript("OnHyperlinkLeave", function(self)
-        W:HideItemTip(self)
-    end)
-
-    setScript("OnHyperlinkClick", function(_, link, text, button)
-        if type(SetItemRef) == "function" then
-            pcall(SetItemRef, link, text, button)
-        end
-    end)
+    -- The window is on the DIALOG strata; keep the item tooltip above it.
+    if type(tip.SetFrameStrata) == "function" then pcall(tip.SetFrameStrata, tip, "TOOLTIP") end
+    if type(tip.SetFrameLevel) == "function" then pcall(tip.SetFrameLevel, tip, 900) end
+    tip:Show()
 end
 
-function W:AcquireRow(index)
-    local row = self.rows[index]
-    if row then return row end
-
-    local path, size, flags = GetFont()
-    row = self.content:CreateFontString(nil, "ARTWORK")
-    row:SetFont(path, size, flags)
-    row:SetJustifyH("LEFT")
-    row:SetJustifyV("TOP")
-    row:SetWordWrap(true)
-    row:SetWidth(contentWidth)
-    self.rows[index] = row
-    return row
-end
+--------------------------------------------------------------------------------
+-- Pools
+--------------------------------------------------------------------------------
 
 function W:ResetRows()
-    for _, row in ipairs(self.rows) do
-        row:SetText("")
-        row:Hide()
+    for _, fs in ipairs(self.texts) do
+        fs:SetText("")
+        fs:Hide()
     end
-    for _, divider in ipairs(self.dividers or {}) do
-        divider:Hide()
+    for _, texture in ipairs(self.textures) do
+        texture:Hide()
     end
-    self.rowIndex = 0
-    self.dividerIndex = 0
+    for _, button in ipairs(self.items) do
+        button:Hide()
+    end
+    self.textIndex = 0
+    self.textureIndex = 0
+    self.itemIndex = 0
     self.cursorY = 0
+    self.blocks = 0
+    self.firstNodeY = nil
+    self.lastNodeY = nil
 end
 
----分隔线用贴图而不是字符：字符宽度随字体变，容易溢出换行
-function W:PushDivider()
-    self.dividerIndex = (self.dividerIndex or 0) + 1
-    local divider = self.dividers[self.dividerIndex]
-    if not divider then
-        divider = self.content:CreateTexture(nil, "ARTWORK")
-        divider:SetTexture("Interface\\Buttons\\WHITE8X8")
-        divider:SetVertexColor(0.35, 0.35, 0.35, 0.85)
-        divider:SetHeight(1)
-        self.dividers[self.dividerIndex] = divider
+---@param style string font object name
+function W:Text(style, text, x, y, w, color, maxLines, justify)
+    self.textIndex = self.textIndex + 1
+    local fs = self.texts[self.textIndex]
+    if not fs then
+        fs = self.content:CreateFontString(nil, "ARTWORK")
+        fs:SetJustifyV("TOP")
+        self.texts[self.textIndex] = fs
     end
+    fs:SetFontObject(FontObject(style, "QuestFont"))
+    fs:SetJustifyH(justify or "LEFT")
+    fs:SetWordWrap(true)
+    if fs.SetMaxLines then fs:SetMaxLines(maxLines or 0) end
+    fs:SetWidth(w)
+    fs:SetTextColor(color[1], color[2], color[3])
+    fs:SetText(text)
+    fs:ClearAllPoints()
+    fs:SetPoint("TOPLEFT", self.content, "TOPLEFT", x, -y)
+    fs:Show()
 
-    divider:SetWidth(contentWidth)
-    divider:ClearAllPoints()
-    divider:SetPoint("TOPLEFT", self.content, "TOPLEFT", 0, -(self.cursorY + 4))
-    divider:Show()
-
-    self.cursorY = self.cursorY + 9
+    local h = fs:GetStringHeight() or 0
+    if h <= 0 then h = 14 end
+    return h, fs
 end
 
-function W:Push(text, width, r, g, b)
-    if not text or text == "" then return end
-
-    self.rowIndex = self.rowIndex + 1
-    local row = self:AcquireRow(self.rowIndex)
-
-    row:SetWidth(width or contentWidth)
-    row:SetTextColor(r or 1, g or 1, b or 1)
-    row:SetText(text)
-    row:ClearAllPoints()
-    row:SetPoint("TOPLEFT", self.content, "TOPLEFT", 0, -self.cursorY)
-    row:Show()
-
-    local height = row:GetStringHeight() or 0
-    if height <= 0 then height = 14 end
-    self.cursorY = self.cursorY + height + LINE_GAP
+---One line/paragraph in the text column; moves the cursor down.
+function W:Push(style, text, indent, color, maxLines)
+    if not text or text == "" then return 0 end
+    local x = GUTTER + (indent or 0)
+    local w = contentWidth - x - RIGHT_PAD
+    local h = self:Text(style, text, x, self.cursorY, w, color or INK, maxLines)
+    self.cursorY = self.cursorY + h + LINE_GAP
+    return h
 end
 
-function W:PushBlank(height)
-    self.cursorY = self.cursorY + (height or BLOCK_GAP)
+function W:Texture(layer, sublevel)
+    self.textureIndex = self.textureIndex + 1
+    local texture = self.textures[self.textureIndex]
+    if not texture then
+        texture = self.content:CreateTexture(nil, "ARTWORK")
+        self.textures[self.textureIndex] = texture
+    end
+    texture:SetDrawLayer(layer or "ARTWORK", sublevel or 0)
+    texture:SetTexCoord(0, 1, 0, 1)
+    texture:SetVertexColor(1, 1, 1, 1)
+    texture:SetBlendMode("BLEND")
+    if texture.SetDesaturated then texture:SetDesaturated(false) end
+    texture:SetAlpha(1)
+    texture:ClearAllPoints()
+    texture:Show()
+    return texture
 end
 
-function W:PushWrapped(text, prefix, width, r, g, b)
-    local lines = F.Wrap(text, prefix or "", width or contentWidth, self.content)
-    for _, line in ipairs(lines) do
-        self:Push(line, width or contentWidth, r, g, b)
-    end
-end
-
---------------------------------------------------------------------------------
--- 内容
---------------------------------------------------------------------------------
-
-local function RewardLines(detail)
-    local out = {}
-
-    local parts = {}
-    if detail.xp and detail.xp > 0 then
-        local r, g, b = F.DifficultyColor(detail.level, detail.id)
-        parts[#parts + 1] = F.Hex(r, g, b, F.Number(detail.xp) .. " " .. L["经验"])
-    end
-    if detail.money and detail.money > 0 then
-        parts[#parts + 1] = F.Coins(detail.money)
-    end
-    if #parts > 0 then
-        out[#out + 1] = table.concat(parts, "   ")
+function W:ItemButton()
+    self.itemIndex = self.itemIndex + 1
+    local button = self.items[self.itemIndex]
+    if button then
+        button:Show()
+        return button
     end
 
-    if detail.items and #detail.items > 0 then
-        local texts = {}
-        for _, item in ipairs(detail.items) do
-            texts[#texts + 1] = item.text
+    button = TryCreate("Button", nil, self.content, "LargeItemButtonTemplate")
+    if not button then
+        -- Hand-built copy of the quest reward button.
+        button = CreateFrame("Button", nil, self.content)
+        button:SetSize(ITEM_W, ITEM_H)
+        button.Icon = button:CreateTexture(nil, "BACKGROUND")
+        button.Icon:SetSize(39, 39)
+        button.Icon:SetPoint("TOPLEFT")
+        button.NameFrame = button:CreateTexture(nil, "BACKGROUND")
+        button.NameFrame:SetTexture("Interface\\QuestFrame\\UI-QuestItemNameFrame")
+        button.NameFrame:SetSize(128, 64)
+        button.NameFrame:SetPoint("LEFT", button.Icon, "RIGHT", -10, 0)
+        button.Name = button:CreateFontString(nil, "ARTWORK")
+        button.Name:SetFontObject(FontObject("GameFontHighlight"))
+        button.Name:SetJustifyH("LEFT")
+        button.Name:SetSize(90, 36)
+        button.Name:SetPoint("LEFT", button.NameFrame, "LEFT", 15, 0)
+        button.Count = button:CreateFontString(nil, "OVERLAY")
+        button.Count:SetFontObject(FontObject("NumberFontNormal"))
+        button.Count:SetPoint("BOTTOMRIGHT", button.Icon, "BOTTOMRIGHT", -1, 1)
+    end
+
+    local highlight = button:CreateTexture(nil, "HIGHLIGHT")
+    highlight:SetTexture("Interface\\Buttons\\ButtonHilight-Square")
+    highlight:SetBlendMode("ADD")
+    if button.Icon then highlight:SetAllPoints(button.Icon) else highlight:SetAllPoints() end
+
+    button:SetScript("OnEnter", ShowItemTip)
+    button:SetScript("OnLeave", function(self) W:HideItemTip(self) end)
+    button:SetScript("OnClick", function(self)
+        if self.itemLink and type(HandleModifiedItemClick) == "function" then
+            pcall(HandleModifiedItemClick, self.itemLink)
         end
-        out[#out + 1] = table.concat(texts, "   ")
+    end)
+
+    self.items[self.itemIndex] = button
+    return button
+end
+
+--------------------------------------------------------------------------------
+-- Content
+--------------------------------------------------------------------------------
+
+---Reward buttons in a grid, like the reward list of a quest dialog.
+function W:PushItems(items)
+    if type(items) ~= "table" or #items == 0 then return end
+
+    local x0 = GUTTER + 2
+    local avail = contentWidth - x0 - RIGHT_PAD
+    local columns = math.max(1, math.floor((avail + ITEM_GAP) / (ITEM_W + ITEM_GAP)))
+
+    local y = self.cursorY + 2
+    for index, item in ipairs(items) do
+        local column = (index - 1) % columns
+        local row = math.floor((index - 1) / columns)
+        local itemID, name, count, link, quality = ItemParts(item)
+
+        local button = self:ItemButton()
+        button:ClearAllPoints()
+        button:SetPoint("TOPLEFT", self.content, "TOPLEFT",
+            x0 + column * (ITEM_W + ITEM_GAP), -(y + row * (ITEM_H + ITEM_GAP)))
+        button.itemLink = link
+        if button.Icon then
+            button.Icon:SetTexture(itemID and ItemIcon(itemID) or "Interface\\Icons\\INV_Misc_QuestionMark")
+        end
+        if button.Name then
+            button.Name:SetText(name)
+            button.Name:SetTextColor(QualityColor(quality))
+        end
+        if button.Count then
+            button.Count:SetText((count and count > 1) and tostring(count) or "")
+        end
     end
 
-    for _, rep in ipairs(detail.reputations or {}) do
-        local text = (rep.value > 0 and "+" or "") .. rep.value .. " " .. rep.faction
-        out[#out + 1] = F.Hex(0.35, 0.55, 1, text)
-    end
+    local rows = math.ceil(#items / columns)
+    self.cursorY = y + rows * (ITEM_H + ITEM_GAP)
+end
 
-    return out
+function W:PushBreak()
+    local texture = self:Texture("ARTWORK")
+    texture:SetTexture("Interface\\QuestFrame\\UI-HorizontalBreak")
+    texture:SetSize(256, 32)
+    local textWidth = contentWidth - GUTTER - RIGHT_PAD
+    texture:SetPoint("TOP", self.content, "TOPLEFT", GUTTER + textWidth / 2, -(self.cursorY - 4))
+    texture:SetAlpha(0.9)
+    self.cursorY = self.cursorY + 24
 end
 
 function W:RenderQuestBlock(detail, kind)
     if not detail then return end
 
-    -- 分隔线（第一个块不画）
-    if self.rowIndex and self.rowIndex > 0 then
-        self:PushDivider()
+    if self.blocks > 0 then self:PushBreak() end
+    self.blocks = self.blocks + 1
+
+    local isCurrent = (kind == "current")
+    local info = StateInfo(detail.state)
+    local top = self.cursorY
+    self.cursorY = self.cursorY + BLOCK_PAD
+
+    -- Title row: marker on the timeline, quest name, state on the right.
+    local stateText = F.Hex(info.r, info.g, info.b, info.text)
+    local titleY = self.cursorY
+    local _, stateFS = self:Text("QuestFontNormalSmall", stateText, GUTTER, titleY + 4,
+        contentWidth - GUTTER - RIGHT_PAD, LABEL, 1, "RIGHT")
+    local stateWidth = (stateFS.GetUnboundedStringWidth and stateFS:GetUnboundedStringWidth())
+        or (stateFS.GetStringWidth and stateFS:GetStringWidth()) or 80
+
+    local titleWidth = contentWidth - GUTTER - RIGHT_PAD - stateWidth - 12
+    if titleWidth < 120 then titleWidth = 120 end
+    local titleHeight = self:Text("QuestTitleFont", detail.name or "?", GUTTER, titleY, titleWidth, INK)
+    self.cursorY = titleY + titleHeight + LINE_GAP
+
+    local nodeSize = isCurrent and 22 or 16
+    local nodeY = titleY + math.min(titleHeight, 20) / 2
+    local node = self:Texture("OVERLAY", 2)
+    node:SetTexture(info.icon)
+    node:SetSize(nodeSize, nodeSize)
+    node:SetPoint("CENTER", self.content, "TOPLEFT", GUTTER / 2 - 2, -nodeY)
+    if info.grey and node.SetDesaturated then node:SetDesaturated(true) end
+    if not self.firstNodeY then self.firstNodeY = nodeY end
+    self.lastNodeY = nodeY
+
+    -- Line under the title: where it sits in the chain, level, dungeon/raid tag.
+    local meta = {}
+    if KIND[kind] then meta[#meta + 1] = KIND[kind] end
+    if detail.level and detail.level > 0 then
+        local r, g, b = F.DifficultyColor(detail.level, detail.id)
+        meta[#meta + 1] = F.Hex(r * 0.55, g * 0.55, b * 0.55, L.F("Level %d", detail.level))
     end
-
-    -- 标题行：[前置] [31] 任务名   (精英 · 副本)   (进行中)
-    local levelText = (detail.level and detail.level > 0) and ("[" .. detail.level .. "] ") or ""
-    local r, g, b = F.DifficultyColor(detail.level, detail.id)
-    local head = KindTag(kind) .. " " .. F.Hex(r, g, b, levelText .. detail.name)
-
-    local tags = {}
     if detail.isDungeon then
-        tags[#tags + 1] = F.Hex(1, 0.55, 0.25, detail.tagId == 81 and L["副本任务"] or L["团队副本"])
+        meta[#meta + 1] = F.Hex(0.62, 0.22, 0.02, detail.tagId == 81 and L["副本任务"] or L["团队副本"])
     elseif detail.tagText then
-        tags[#tags + 1] = F.Hex(0.85, 0.75, 0.45, detail.tagText)
+        meta[#meta + 1] = detail.tagText
     end
-    if #tags > 0 then
-        head = head .. "  " .. F.Hex(0.5, 0.5, 0.5, "(") .. table.concat(tags, F.Hex(0.5, 0.5, 0.5, " · ")) .. F.Hex(0.5, 0.5, 0.5, ")")
-    end
-    head = head .. "   " .. F.Hex(0.5, 0.5, 0.5, "(") .. StateLine(detail.state) .. F.Hex(0.5, 0.5, 0.5, ")")
-
-    self:Push(head)
-
-    -- 在哪接 / 在哪交
-    local startText
-    if detail.startName then
-        startText = detail.startName .. (detail.startZone and ("  ·  " .. detail.startZone) or "")
-    elseif detail.startZone then
-        startText = detail.startZone
-    end
-    if startText then
-        self:Push(INDENT .. F.Hex(0.6, 0.6, 0.6, L["接取："]) .. F.Hex(0.85, 0.85, 0.85, startText))
+    if #meta > 0 then
+        self:Push("QuestFontNormalSmall", table.concat(meta, "  •  "), 0, LABEL)
     end
 
-    local endText
-    if detail.endName then
-        endText = detail.endName .. (detail.endZone and ("  ·  " .. detail.endZone) or "")
-    elseif detail.endZone then
-        endText = detail.endZone
+    local function place(label, name, zone)
+        local where
+        if name then
+            where = name .. (zone and zone ~= "" and (", " .. zone) or "")
+        elseif zone and zone ~= "" then
+            where = zone
+        end
+        if where then
+            self:Push("QuestFontNormalSmall", Hex(LABEL, label) .. " " .. Hex(INK, where), 0, INK)
+        end
     end
-    if endText then
-        self:Push(INDENT .. F.Hex(0.6, 0.6, 0.6, L["交付："]) .. F.Hex(0.85, 0.85, 0.85, endText))
-    end
+    place(L["接取："], detail.startName, detail.startZone)
+    place(L["交付："], detail.endName, detail.endZone)
 
-    -- 任务详情
+    -- Quest text.
     local desc = detail.description or {}
     if #desc > 0 then
-        self:Push(INDENT .. F.Hex(0.55, 0.55, 0.55, L["任务详情"]))
-        local used = 0
+        self.cursorY = self.cursorY + 4
+        self:Push("QuestFontNormalSmall", L["任务详情"], 0, LABEL)
+        local budget = DescLines()
         for _, paragraph in ipairs(desc) do
-            if used >= MAX_DESC_LINES then break end
-            for _, line in ipairs(F.Wrap(paragraph, INDENT .. "  ", contentWidth - 12, self.content)) do
-                if used >= MAX_DESC_LINES then break end
-                self:Push(line, contentWidth - 12, 0.86, 0.86, 0.86)
-                used = used + 1
-            end
-        end
-        if used >= MAX_DESC_LINES then
-            self:Push(INDENT .. "  " .. F.Hex(0.5, 0.5, 0.5, L["…（描述较长，已截断）"]))
+            if budget <= 0 then break end
+            local clean = tostring(paragraph):gsub("\r", ""):gsub("\n", " ")
+            local h = self:Push("QuestFont", clean, 8, INK, budget)
+            budget = budget - math.max(1, math.floor(h / 13 + 0.5))
         end
     end
 
-    -- 完成条件
+    -- Objectives.
     local objectives = detail.objectives or {}
     if #objectives > 0 then
-        self:Push(INDENT .. F.Hex(0.55, 0.55, 0.55, L["完成条件"]))
-        local used = 0
-        for _, line in ipairs(objectives) do
-            if used >= MAX_OBJECTIVE_LINES then break end
-            for _, wrapped in ipairs(F.Wrap(line, INDENT .. "  - ", contentWidth - 12, self.content)) do
-                if used >= MAX_OBJECTIVE_LINES then break end
-                self:Push(wrapped, contentWidth - 12, 1, 0.95, 0.75)
-                used = used + 1
+        self.cursorY = self.cursorY + 4
+        self:Push("QuestFontNormalSmall", L["完成条件"], 0, LABEL)
+        for index, line in ipairs(objectives) do
+            if index > MAX_OBJECTIVES then
+                self:Push("QuestFontNormalSmall", L["…（条件较多，已截断）"], 8, FAINT)
+                break
             end
-        end
-        if used >= MAX_OBJECTIVE_LINES then
-            self:Push(INDENT .. "  " .. F.Hex(0.5, 0.5, 0.5, L["…（条件较多，已截断）"]))
-        end
-    end
-
-    -- 奖励
-    local rewards = RewardLines(detail)
-    if #rewards > 0 then
-        self:Push(INDENT .. F.Hex(0.55, 0.55, 0.55, L["奖励"]))
-        for _, line in ipairs(rewards) do
-            self:PushWrapped(line, INDENT .. "  ", contentWidth - 12, 1, 1, 1)
+            local bullet = self:Texture("ARTWORK")
+            bullet:SetTexture("Interface\\QuestFrame\\UI-Quest-BulletPoint")
+            bullet:SetSize(13, 13)
+            bullet:SetPoint("TOPLEFT", self.content, "TOPLEFT", GUTTER + 6, -(self.cursorY + 1))
+            self:Push("QuestFont", tostring(line), 22, INK)
         end
     end
 
-    self:PushBlank(BLOCK_GAP)
+    -- Rewards.
+    local hasXP = detail.xp and detail.xp > 0
+    local hasMoney = detail.money and detail.money > 0
+    local items = detail.items or {}
+    local reputations = detail.reputations or {}
+    if hasXP or hasMoney or #items > 0 or #reputations > 0 then
+        self.cursorY = self.cursorY + 4
+        self:Push("QuestFontNormalSmall", L["奖励"], 0, LABEL)
+
+        local parts = {}
+        if hasXP then
+            -- some packs carry their own leading space in the unit ("1,250 XP" either way)
+            parts[#parts + 1] = ((F.Number(detail.xp) .. " " .. L["经验"]):gsub("%s+", " "))
+        end
+        if hasMoney then parts[#parts + 1] = F.Coins(detail.money) end
+        if #parts > 0 then
+            self:Push("QuestFont", table.concat(parts, "     "), 8, INK)
+        end
+        for _, rep in ipairs(reputations) do
+            local text = (rep.value > 0 and "+" or "") .. rep.value .. " " .. tostring(rep.faction)
+            self:Push("QuestFont", text, 8, REP)
+        end
+        self:PushItems(items)
+    end
+
+    self.cursorY = self.cursorY + BLOCK_PAD
+
+    -- The quest you opened the window for gets the quest-log selection glow.
+    if isCurrent then
+        local glow = self:Texture("BACKGROUND", 1)
+        glow:SetTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight")
+        glow:SetBlendMode("ADD")
+        glow:SetAlpha(0.45)
+        glow:SetPoint("TOPLEFT", self.content, "TOPLEFT", 0, -top)
+        glow:SetPoint("BOTTOMRIGHT", self.content, "TOPRIGHT", 0, -self.cursorY)
+    end
 end
 
---------------------------------------------------------------------------------
--- 渲染 / 显示
---------------------------------------------------------------------------------
+---Vertical line that strings the quest markers together.
+function W:DrawTimeline()
+    if not self.firstNodeY or not self.lastNodeY or self.lastNodeY <= self.firstNodeY then return end
+    local line = self:Texture("ARTWORK", -1)
+    line:SetTexture("Interface\\Buttons\\WHITE8X8")
+    line:SetVertexColor(0.35, 0.22, 0.08, 0.55)
+    line:SetWidth(2)
+    line:SetPoint("TOP", self.content, "TOPLEFT", GUTTER / 2 - 2, -self.firstNodeY)
+    line:SetPoint("BOTTOM", self.content, "TOPLEFT", GUTTER / 2 - 2, -self.lastNodeY)
+end
 
 function W:Render(questId)
     self:Create()
@@ -626,7 +835,7 @@ function W:Render(questId)
     for _, entry in ipairs(entries) do
         local detail = D:GetQuestDetail(entry.id)
         if detail then
-            -- 已完成的任务默认折叠起来，当前任务无论什么状态都显示
+            -- Completed quests are folded away by default; the opened quest is always shown.
             local isCompleted = (detail.state == "completed")
             if isCompleted then completedTotal = completedTotal + 1 end
 
@@ -639,21 +848,18 @@ function W:Render(questId)
         end
     end
 
+    self:DrawTimeline()
+
     self.hiddenCompleted = hiddenCompleted
     self.completedCount = completedTotal
 
-    if hiddenCompleted > 0 then
-        self:PushDivider()
-        self:Push(F.Hex(0.55, 0.55, 0.55,
-            L.F("已隐藏 %d 个已完成的任务 · 点右上角「显示全部」展开", hiddenCompleted)))
-    end
-
     if rendered == 0 then
-        self:Push(F.Hex(1, 0.4, 0.4, L["没有取到任务数据（Questie 数据源可能未就绪）"]))
-        self:PushBlank(20)
+        self.cursorY = self.cursorY + 12
+        self:Push("QuestFont", L["没有取到任务数据（Questie 数据源可能未就绪）"], 0, { 0.6, 0.1, 0.1 })
     end
 
-    self.content:SetHeight(math.max(1, self.cursorY + 8))
+    self.content:SetWidth(contentWidth)
+    self.content:SetHeight(math.max(1, self.cursorY + 10))
     self.questId = questId
 
     local name = D:GetName(questId) or L.F("任务 %s", tostring(questId))
@@ -663,23 +869,21 @@ function W:Render(questId)
     else
         suffix = L.F("（%d 环）", rendered)
     end
-    self.title:SetText(L.F("任务链详情 · %s", name) .. F.Hex(0.6, 0.6, 0.6, suffix))
+    self.title:SetText(F.Hex(1, 0.82, 0, name) .. "  " .. F.Hex(0.7, 0.7, 0.7, suffix))
 
     self:UpdateCompletedToggle()
 
     self.scroll:SetVerticalScroll(0)
     self:UpdateScrollbar()
 
-    QCT.Log:Add("window", "渲染详情窗 | 任务:", questId, "| 显示环节:", rendered,
-        "| 隐藏已完成:", hiddenCompleted, "| 展开全部:", self.showCompleted and "是" or "否")
+    QCT.Log:Add("window", "render chain window | quest:", questId, "| shown:", rendered,
+        "| hidden completed:", hiddenCompleted, "| expanded:", self.showCompleted and "yes" or "no")
 end
 
----右上角「显示全部 / 隐藏已完成」按钮的状态
 function W:UpdateCompletedToggle()
     local toggle = self.completedToggle
     if not toggle then return end
 
-    -- 整条链里压根没有已完成的任务，按钮就不用出现
     if (self.completedCount or 0) == 0 then
         toggle:Hide()
         return
@@ -687,84 +891,76 @@ function W:UpdateCompletedToggle()
 
     toggle:Show()
     if self.showCompleted then
-        self.completedLabel:SetText(L["隐藏已完成"])
-        self.completedLabel:SetTextColor(1, 0.82, 0.2)
+        toggle:SetText(L["隐藏已完成"])
     else
-        self.completedLabel:SetText(L.F("显示全部 (%d)", self.hiddenCompleted or 0))
-        self.completedLabel:SetTextColor(0.85, 0.85, 0.85)
+        toggle:SetText(L.F("显示全部 (%d)", self.hiddenCompleted or 0))
     end
+    local textWidth = (toggle.GetTextWidth and toggle:GetTextWidth()) or 120
+    toggle:SetWidth(math.max(130, textWidth + 36))
 end
 
 function W:ToggleShowCompleted()
     self.showCompleted = not self.showCompleted
     if self.questId then
         local ok, err = pcall(self.Render, self, self.questId)
-        if not ok then QCT.Log:Add("window", "切换显示失败:", tostring(err)) end
+        if not ok then QCT.Log:Add("window", "toggle completed failed:", tostring(err)) end
     end
+end
+
+--------------------------------------------------------------------------------
+-- Scrolling
+--------------------------------------------------------------------------------
+
+local function ScrollRange(self)
+    local range = 0
+    if self.scroll and self.scroll.GetVerticalScrollRange then
+        range = self.scroll:GetVerticalScrollRange() or 0
+    end
+    if range <= 0 and self.scroll and self.content then
+        range = (self.content:GetHeight() or 0) - (self.scroll:GetHeight() or 0)
+    end
+    if range < 0 then range = 0 end
+    return range
 end
 
 function W:Scroll(delta)
-    local step = 40
-    self:ScrollTo((self.scroll:GetVerticalScroll() or 0) - delta * step)
+    if not self.scroll then return end
+    self:ScrollTo((self.scroll:GetVerticalScroll() or 0) - delta * 40)
 end
 
 function W:ScrollTo(value)
-    local maxScroll = self.maxScroll or 0
-    if value < 0 then value = 0 end
+    if not self.scroll then return end
+    local maxScroll = ScrollRange(self)
+    value = tonumber(value) or 0
     if value > maxScroll then value = maxScroll end
+    if value < 0 then value = 0 end
     self.scroll:SetVerticalScroll(value)
-    self:UpdateScrollbar()
 end
 
+---The native scroll bar tracks the scroll frame by itself; just make sure the range is fresh.
 function W:UpdateScrollbar()
-    if not (self.scroll and self.thumb and self.track) then return end
-
-    local viewHeight = self.scroll:GetHeight() or 1
-    local contentHeight = self.content:GetHeight() or 1
-    local maxScroll = contentHeight - viewHeight
-    if maxScroll < 0 then maxScroll = 0 end
-    self.maxScroll = maxScroll
-
-    local trackHeight = viewHeight
-    self.thumb.trackHeight = trackHeight
-    self.thumb.maxScroll = maxScroll
-
-    if maxScroll <= 0 then
-        self.thumb:Hide()
-        return
-    end
-
-    self.thumb:Show()
-    local thumbHeight = math.max(30, trackHeight * (viewHeight / contentHeight))
-    self.thumb:SetHeight(thumbHeight)
-
-    local scroll = self.scroll:GetVerticalScroll() or 0
-    if scroll > maxScroll then scroll = maxScroll end
-    local travel = trackHeight - thumbHeight
-    local offset = (maxScroll > 0) and (scroll / maxScroll * travel) or 0
-    self.thumb:ClearAllPoints()
-    self.thumb:SetPoint("TOPLEFT", self.track, "TOPLEFT", 0, -offset)
+    local scroll = self.scroll
+    if not scroll then return end
+    if scroll.UpdateScrollChildRect then pcall(scroll.UpdateScrollChildRect, scroll) end
+    local bar = scroll.ScrollBar
+    if bar and type(bar.Update) == "function" then pcall(bar.Update, bar) end
 end
 
----按「哪里有空」摆窗口：优先光标右侧，右边放不下就翻到左边，上下贴边自动收回来。
----
----以前固定 CENTER（拖过之后一直停在原地），玩家反馈"永远从右下角冒出来"，
----在任务日志/地图边上把要看的任务挡得严严实实。
+--------------------------------------------------------------------------------
+-- Placement
+--------------------------------------------------------------------------------
+
 function W:PlaceWindow()
     local frame = self.frame
     if not frame then return end
-    if self.userMoved then return end     -- 玩家自己拖过，就尊重他的位置
+    if self.userMoved then return end
 
-    local screenWidth = UIParent:GetWidth() or 1920
-    local screenHeight = UIParent:GetHeight() or 1080
+    local screenWidth, screenHeight = ScreenSize()
     local frameWidth = frame:GetWidth() or 0
     local frameHeight = frame:GetHeight() or 0
-    -- 刚 /reload 后第一次开窗，尺寸可能还是 0（还没真正排版完），用配置值兜底
     if frameWidth <= 0 then frameWidth = width or 480 end
-    if frameHeight <= 0 then frameHeight = HEIGHT or 500 end
+    if frameHeight <= 0 then frameHeight = height or 500 end
 
-    -- 屏幕居中（水平、垂直都居中）。玩家反馈：贴在光标旁会被挤到边上/偏上，
-    -- 居中看着最稳，也不会一半在屏幕外。
     local x = (screenWidth - frameWidth) / 2
     local y = (screenHeight + frameHeight) / 2
     if y - frameHeight < 12 then y = 12 + frameHeight end
@@ -772,29 +968,27 @@ function W:PlaceWindow()
 
     frame:ClearAllPoints()
     frame:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x, y)
-    QCT.Log:Add("window", "摆放窗口（屏幕居中）:", string.format("%.0f,%.0f", x, y))
+    QCT.Log:Add("window", "place window (screen centre):", string.format("%.0f,%.0f", x, y))
 end
 
----Tab 页签：同一点位有多个任务时，在标题下方排一行，点一下就切过去
----@param index number
-function W:CreateTab(index)
-    local frame = self.frame
-    local path, size, flags = GetFont()
+--------------------------------------------------------------------------------
+-- Tabs: several quests on the same map spot
+--------------------------------------------------------------------------------
 
-    local tab = CreateFrame("Button", nil, frame)
+function W:CreateTab(index)
+    local tab = CreateFrame("Button", nil, self.frame)
     tab:SetSize(80, 18)
 
     local label = tab:CreateFontString(nil, "OVERLAY")
-    label:SetFont(path, size - 1, flags)
+    label:SetFontObject(FontObject("GameFontNormalSmall"))
     label:SetPoint("CENTER")
     label:SetJustifyH("CENTER")
 
-    -- 当前页签下面画一条亮线，其它页签只有文字（不再用底色方块，看着不丑）
     local underline = tab:CreateTexture(nil, "ARTWORK")
     underline:SetTexture("Interface\\Buttons\\WHITE8X8")
     underline:SetHeight(2)
-    underline:SetPoint("BOTTOMLEFT", tab, "BOTTOMLEFT", 0, -2)
-    underline:SetPoint("BOTTOMRIGHT", tab, "BOTTOMRIGHT", 0, -2)
+    underline:SetPoint("BOTTOMLEFT", tab, "BOTTOMLEFT", 0, -1)
+    underline:SetPoint("BOTTOMRIGHT", tab, "BOTTOMRIGHT", 0, -1)
     underline:SetVertexColor(1, 0.82, 0.2, 1)
     underline:Hide()
 
@@ -803,30 +997,7 @@ function W:CreateTab(index)
     return tab
 end
 
----有页签时，把标题/分隔线/滚动区整体下移一点
-function W:ShiftContent(hasTabs)
-    if self.contentShifted == hasTabs then return end
-    self.contentShifted = hasTabs
-
-    local rows = self.tabRows or 1
-    local offset = hasTabs and (14 + rows * 22) or 0
-    if self.title then
-        self.title:ClearAllPoints()
-        self.title:SetPoint("TOPLEFT", self.frame, "TOPLEFT", PAD, -10 - offset)
-    end
-    if self.divider then
-        self.divider:ClearAllPoints()
-        self.divider:SetPoint("TOPLEFT", self.frame, "TOPLEFT", PAD, -(TITLE_HEIGHT + 4 + offset))
-        self.divider:SetPoint("TOPRIGHT", self.frame, "TOPRIGHT", -PAD, -(TITLE_HEIGHT + 4 + offset))
-    end
-    if self.scroll then
-        self.scroll:ClearAllPoints()
-        self.scroll:SetPoint("TOPLEFT", self.frame, "TOPLEFT", PAD, -(TITLE_HEIGHT + 12 + offset))
-        self.scroll:SetPoint("BOTTOMRIGHT", self.frame, "BOTTOMRIGHT", -(PAD + SCROLLBAR_WIDTH + 6), PAD)
-    end
-end
-
----设置页签列表（list[1] 是当前打开的）
+---@param list number[]? quest ids on the same spot
 function W:SetTabs(list, activeId)
     local frame = self.frame
     if not frame then return end
@@ -836,14 +1007,15 @@ function W:SetTabs(list, activeId)
     local count = type(list) == "table" and #list or 0
     if count < 2 then
         for _, button in ipairs(self.tabButtons) do button:Hide() end
-        self:ShiftContent(false)
+        self:LayoutAttic(1, false)
         return
     end
 
     local shown = math.min(count, 4)
     local frameWidth = frame:GetWidth() or width or 480
-    local maxX = frameWidth - PAD
-    local cursorX, cursorY = PAD, -9
+    local left = self.titleLeft
+    local maxX = frameWidth - 16
+    local cursorX, cursorY = left, -41
     local rows = 1
 
     for index = 1, shown do
@@ -854,27 +1026,28 @@ function W:SetTabs(list, activeId)
         local name = D:GetName(questId) or ("#" .. tostring(questId))
         button.label:SetText(name)
 
-        -- 完整显示名字：宽度 = 文字宽度 + 内边距，不截断
         local textWidth = button.label:GetStringWidth() or 0
-        local tabWidth = math.max(48, textWidth + 20)
-        button:SetSize(tabWidth, 18)
-        button.underline:SetPoint("BOTTOMLEFT", button, "BOTTOMLEFT", 0, -2)
-        button.underline:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", 0, -2)
+        local tabWidth = math.max(48, textWidth + 16)
+        button:SetSize(tabWidth, 16)
 
-        -- 一行放不下就换行
-        if cursorX + tabWidth > maxX and cursorX > PAD then
-            cursorX = PAD
-            cursorY = cursorY - 22
+        if cursorX + tabWidth > maxX and cursorX > left then
+            cursorX = left
+            cursorY = cursorY - 20
             rows = rows + 1
         end
 
         local active = (questId == activeId)
-        button.label:SetTextColor(active and 1 or 0.72, active and 0.85 or 0.72, active and 0.3 or 0.72)
-        if active then button.underline:Show() else button.underline:Hide() end
+        if active then
+            button.label:SetTextColor(1, 0.82, 0)
+            button.underline:Show()
+        else
+            button.label:SetTextColor(0.75, 0.75, 0.75)
+            button.underline:Hide()
+        end
 
         button:ClearAllPoints()
         button:SetPoint("TOPLEFT", frame, "TOPLEFT", cursorX, cursorY)
-        cursorX = cursorX + tabWidth + 10
+        cursorX = cursorX + tabWidth + 8
 
         button:SetScript("OnClick", function()
             if questId ~= activeId then
@@ -885,7 +1058,7 @@ function W:SetTabs(list, activeId)
             if questId ~= activeId then button.label:SetTextColor(1, 1, 1) end
         end)
         button:SetScript("OnLeave", function()
-            if questId ~= activeId then button.label:SetTextColor(0.72, 0.72, 0.72) end
+            if questId ~= activeId then button.label:SetTextColor(0.75, 0.75, 0.75) end
         end)
         button:Show()
     end
@@ -895,25 +1068,27 @@ function W:SetTabs(list, activeId)
     end
 
     self.tabRows = rows
-    self:ShiftContent(true)
+    self:LayoutAttic(rows, true)
 end
+
+--------------------------------------------------------------------------------
+-- Open / close
+--------------------------------------------------------------------------------
 
 function W:Open(questId, tabList)
     if not questId then return end
     if not QCT.db.enabled then return end
 
-    -- 每次打开都回到默认状态：已完成的先折叠
     self.showCompleted = false
 
-    -- 分辨率可能换过、宽度也可能刚被改过，开窗前重新算一次
     self:Create()
     self:ResolveWidth()
-    if self.frame then self.frame:SetSize(width, HEIGHT) end
+    if self.frame then self.frame:SetSize(width, height) end
     if self.content then self.content:SetWidth(contentWidth) end
 
     local ok, err = pcall(self.Render, self, questId)
     if not ok then
-        QCT.Log:Add("window", "渲染出错:", tostring(err))
+        QCT.Log:Add("window", "render error:", tostring(err))
         if self.lastPrintedError ~= tostring(err) then
             self.lastPrintedError = tostring(err)
             QCT:Print(L.F("任务链窗口渲染出错：%s", tostring(err)))
@@ -924,23 +1099,25 @@ function W:Open(questId, tabList)
     self.frame:Show()
     pcall(self.SetTabs, self, tabList, questId)
     pcall(self.PlaceWindow, self)
-    -- 排版要一帧才稳定，所以下一帧再按真实尺寸摆一次（否则首次开窗会偏）
+    -- Layout settles one frame later: place again with the real size and refresh the scroll range.
     if C_Timer and C_Timer.After then
         C_Timer.After(0, function()
-            if W.frame and W.frame:IsShown() then pcall(W.PlaceWindow, W) end
+            if W.frame and W.frame:IsShown() then
+                pcall(W.PlaceWindow, W)
+                pcall(W.UpdateScrollbar, W)
+            end
         end)
     end
 
-    -- 详情窗已经把同样的内容展开得更全了，行内面板就收起来，避免两份信息互相挡
+    -- The window already shows the same information in full, so fold the hover panel.
     if QCT.Tooltip and QCT.Tooltip.Hide then
         pcall(QCT.Tooltip.Hide, QCT.Tooltip)
     end
 end
 
 function W:Close()
-    -- 记一笔：万一窗口"莫名消失"，/qct trace 能看到是哪一次关的
-    QCT.Log:Add("window", "Close() 被调用 | 当前任务:", tostring(self.questId),
-        "| 来源:", self.fromMap and "地图" or "非地图")
+    QCT.Log:Add("window", "Close() | quest:", tostring(self.questId),
+        "| from:", self.fromMap and "map" or "elsewhere")
     self:HideItemTip()
     if self.frame then self.frame:Hide() end
 end
