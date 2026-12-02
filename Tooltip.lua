@@ -2650,8 +2650,42 @@ function T:OnModifierChanged(viaKey, down)
             end
         end
 
-        -- 松开：现场看鼠标下是什么，再决定弹不弹
-        local questId, source = self:QuestIdUnderMouse()
+        -- 松开：先认「鼠标下这个地图图标」自己的任务 ID。
+        -- 以前先走 QuestIdUnderMouse() 的全屏扫描：它按帧层级挑第一个带 questID 字段的帧，
+        -- 而地图上盖着整块画布的那层（任务区域高亮等）身上挂的是**任务日志里选中的任务**，
+        -- 于是对着图标按 Shift 弹出来的却是日志里选中的那条（玩家反馈）。
+        -- 所以图标能直接给出 ID 时就用图标的，扫描只当兜底。
+        local questId, source
+        do
+            local tipIcon = _G.GameTooltip
+            local tipIconShown = tipIcon ~= nil and type(tipIcon.IsShown) == "function" and tipIcon:IsShown()
+            local iconOwner = tipIconShown and CurrentOwner(tipIcon) or nil
+            if not (iconOwner and IsMapQuestIcon(iconOwner)) then iconOwner = nil end
+            if not iconOwner and takeoverOk then iconOwner = self.mapHoverOwner end
+            if iconOwner and IsWorldMapOpen() then
+                local okIcon, id = pcall(self.ResolveQuestIdFromOwner, self, iconOwner)
+                if okIcon and id then
+                    questId = id
+                    source = "地图图标（松开 Shift）"
+                    -- 悬停面板用 Tab 切到了同点位的另一个任务：开窗跟着面板走
+                    local built = self.builtQuestId
+                    local cycle = self.cycleList
+                    if built and built ~= questId and iconOwner == self.mapHoverOwner
+                        and self.panel and self.panel:IsShown() and type(cycle) == "table" then
+                        for _, cycled in ipairs(cycle) do
+                            if cycled == built then
+                                questId = built
+                                source = "地图图标（Tab 切换后）"
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not questId then
+            questId, source = self:QuestIdUnderMouse()
+        end
         local isLogRow = source ~= nil and source:find("日志", 1, true) ~= nil
         if isLogRow then
             -- 扫出来的就是任务日志行：同样交给 Alt
