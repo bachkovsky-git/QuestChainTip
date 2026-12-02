@@ -262,3 +262,75 @@ local other = mock("Button", "QuestieFrame3"); other.__over = true
 hover(other); odd.__hooks.OnLeave(odd); assert(panel:IsShown(), "a stale OnLeave of another icon must not close the new panel")
 other.__hooks.OnHide(other); assert(not panel:IsShown())
 print("GUARD OK")
+
+-- 7) Shift over a quest icon on the world map opens the chain of the quest under the cursor,
+--    not of the tracked / selected one. Regression test for the bug fixed in 72004c1 + fbe8186.
+--    Frame layout mirrors this client's map:  pin(Button) > Frame > ScrollFrame > WorldMapFrame,
+--    plus a canvas-sized highlight layer that carries the questID of the tracked quest.
+local QUEST_A, QUEST_B = 4, 2           -- A is under the cursor, B is tracked and selected in the log
+assert(Q[QUEST_A].name ~= Q[QUEST_B].name, "the two quests must differ by title")
+local function child(kind, parent, rect, name)
+    local f = mock(kind, name)
+    rawset(f, "GetParent", function() return parent end)
+    rawset(f, "GetRect", function() return rect[1], rect[2], rect[3], rect[4] end)
+    return f
+end
+local canvasScroll = child("ScrollFrame", WorldMapFrame, { 0, 0, 1000, 700 })
+local canvas = child("Frame", canvasScroll, { 0, 0, 1000, 700 })
+local highlight = child("Frame", canvas, { 0, 0, 1000, 700 })    -- covers the whole map, sits above the pins
+rawset(highlight, "questID", QUEST_B); rawset(highlight, "GetFrameLevel", function() return 9 end)
+highlight.__over = true
+local mapFrames = {}
+function EnumerateFrames(current)
+    if current == nil then return mapFrames[1] end
+    for i, f in ipairs(mapFrames) do if f == current then return mapFrames[i + 1] end end
+end
+C_QuestLog = { GetSelectedQuest = function() return QUEST_B end }
+C_SuperTrack = { GetSuperTrackedQuestID = function() return QUEST_B end }
+D.logByTitle = { [F.NormalizeTitle(Q[QUEST_A].name)] = QUEST_A, [F.NormalizeTitle(Q[QUEST_B].name)] = QUEST_B }
+rawset(GameTooltip, "NumLines", function() return 1 end)
+local tipOwner
+rawset(GameTooltip, "GetOwner", function() return tipOwner end)
+
+---Hover `pin`, press and release Shift, return the quest whose chain window opened (nil if none).
+---@param takenOver boolean? true: the addon panel replaced the tooltip (GameTooltip hidden, no owner)
+local function shiftOver(pin, title, takenOver)
+    W:Close(); T:Hide()
+    mapFrames = { canvasScroll, canvas, highlight, pin }
+    WorldMapFrame.__shown = true
+    GameTooltip.__shown = not takenOver
+    tipOwner = (not takenOver) and pin or nil
+    GameTooltipTextLeft1.__text = title
+    T.mapHoverOwner = takenOver and pin or nil
+    T.cycleList = nil; T.extraQuests = nil; T.builtQuestId = nil
+    T:OnModifierChanged("SHIFT", true)
+    assert(not W:IsShown(), "pressing Shift must not open the window (only releasing does)")
+    T:OnModifierChanged("SHIFT", false)
+    local opened = W:IsShown() and W.questId or nil
+    W:Close(); T.mapHoverOwner = nil; tipOwner = nil
+    return opened
+end
+local function expectA(what, opened)
+    assert(opened == QUEST_A, what .. ": expected the chain of quest " .. QUEST_A .. " (under the cursor), got "
+        .. tostring(opened) .. (opened == QUEST_B and " (the tracked quest)" or ""))
+end
+local PIN_RECT = { 490, 490, 20, 20 }   -- the cursor stub is at 500,500
+-- a) native pin: nameless button with no quest id at all, only the tooltip title tells which quest it is
+local barePin = child("Button", canvas, PIN_RECT)
+assert(T:ResolveQuestIdFromOwner(barePin) == nil, "the bare pin must carry no quest id")
+expectA("pin without questID", shiftOver(barePin, Q[QUEST_A].name))
+-- b) pin that carries questID itself
+local idPin = child("Button", canvas, PIN_RECT); rawset(idPin, "questID", QUEST_A); idPin.__over = true
+expectA("pin with questID", shiftOver(idPin, Q[QUEST_A].name))
+-- c) same pin when the tooltip title is unreadable (secret value on this client): the field alone must do
+expectA("pin with questID, no title", shiftOver(idPin, nil))
+-- d) Questie icon whose tooltip the addon took over: GameTooltip is hidden and has no owner
+local questiePin = child("Button", canvas, PIN_RECT, "QuestieFrame77")
+rawset(questiePin, "data", { Id = QUEST_A }); rawset(questiePin, "miniMapIcon", false); questiePin.__over = true
+expectA("Questie icon, tooltip taken over", shiftOver(questiePin, nil, true))
+-- e) map closed: releasing Shift must not open anything
+W:Close(); mapFrames = { canvasScroll, canvas, highlight, idPin }; tipOwner = idPin; GameTooltip.__shown = true
+WorldMapFrame.__shown = false
+T:OnModifierChanged("SHIFT", false); assert(not W:IsShown(), "closed map must not open the window")
+WorldMapFrame.__shown = true; tipOwner = nil; mapFrames = {}
+print("MAP SHIFT OK")
