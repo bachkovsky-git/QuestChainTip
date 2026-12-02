@@ -1682,6 +1682,24 @@ local function QuestIdFromHoveredFrame(frame)
     return nil, nil
 end
 
+---光标下的地图标记自己带的任务 ID（Shift 那条路的兜底）。
+---只看世界地图里、边长不超过 96 的小帧：整张画布大小的图层（任务区域高亮之类）
+---身上挂的是「日志里选中的任务」，不是鼠标下这个标记。
+---@return number? questId, string? source
+local function MapPinQuestIdUnderCursor()
+    for _, frame in ipairs(CursorFrames(16)) do
+        local left, _, width, height = FrameRect(frame)
+        local isOurs = (QCT.Window and frame == QCT.Window.frame) or (T.panel and frame == T.panel)
+        if left and width <= 96 and height <= 96 and not isOurs
+            and IsOnWorldMap(frame) and IsMapQuestIcon(frame) then
+            local ok, questId = pcall(T.ResolveQuestIdFromOwner, T, frame)
+            if ok and questId then return questId, "地图标记字段（光标下）" end
+        end
+    end
+    return nil, nil
+end
+T.MapPinQuestIdUnderCursor = MapPinQuestIdUnderCursor
+
 ---鼠标现在压在哪条任务日志上？返回 questId 和一句来源说明。
 ---三条路，前一条走不通就走下一条：
 ---  1) 鼠标焦点帧（含祖先）的 GetID() → 任务日志索引
@@ -2661,6 +2679,7 @@ function T:OnModifierChanged(viaKey, down)
             local tipIconShown = tipIcon ~= nil and type(tipIcon.IsShown) == "function" and tipIcon:IsShown()
             local iconOwner = tipIconShown and CurrentOwner(tipIcon) or nil
             if not (iconOwner and IsMapQuestIcon(iconOwner)) then iconOwner = nil end
+            local liveOwner = iconOwner
             if not iconOwner and takeoverOk then iconOwner = self.mapHoverOwner end
             if iconOwner and IsWorldMapOpen() then
                 local okIcon, id = pcall(self.ResolveQuestIdFromOwner, self, iconOwner)
@@ -2680,11 +2699,23 @@ function T:OnModifierChanged(viaKey, down)
                             end
                         end
                     end
+                elseif liveOwner then
+                    -- 暴雪自己的任务标记是无名按钮、身上没有任务 ID：用**提示框标题**反查。
+                    -- 这一步必须排在扫描前面：否则扫描先命中别的帧，标题这条路永远走不到
+                    -- （玩家反馈：悬停两个不同任务的标记，弹出来的都是同一个第三个任务）。
+                    local okDetect, detected = pcall(self.DetectQuestId, self, tipIcon)
+                    if okDetect and detected then
+                        questId = detected
+                        source = "地图图标（标题识别）"
+                    end
                 end
             end
         end
         if not questId then
-            questId, source = self:QuestIdUnderMouse()
+            -- 兜底：只认光标下**小尺寸**、挂在地图里的标记身上的任务 ID。
+            -- 不再用 QuestIdUnderMouse() 的全屏扫描：它会把按钮的 GetID() 当日志索引、
+            -- 也会认盖住整张地图的大帧上的 questID，在地图上给出的是不相干的任务。
+            questId, source = MapPinQuestIdUnderCursor()
         end
         local isLogRow = source ~= nil and source:find("日志", 1, true) ~= nil
         if isLogRow then
