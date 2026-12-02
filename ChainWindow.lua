@@ -719,10 +719,10 @@ function W:RenderQuestBlock(detail, kind)
     if detail.isDungeon then
         meta[#meta + 1] = F.Hex(0.62, 0.22, 0.02, detail.tagId == 81 and L["副本任务"] or L["团队副本"])
     elseif detail.tagText then
-        meta[#meta + 1] = detail.tagText
+        meta[#meta + 1] = L[detail.tagText]
     end
     if #meta > 0 then
-        self:Push("QuestFontNormalSmall", table.concat(meta, "  •  "), 0, LABEL)
+        self:Push("QuestFontNormalSmall", table.concat(meta, ",  "), 0, LABEL)
     end
 
     local function place(label, name, zone)

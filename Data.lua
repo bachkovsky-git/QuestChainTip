@@ -6,6 +6,7 @@
 local ADDON, ns = ...
 local QCT = ns
 local F = QCT.Format
+local L = QCT.Locale
 local D = {}
 QCT.Data = D
 
@@ -866,14 +867,14 @@ function D:GetStartPlace(questId)
     if objectId then
         local object = self:GetObject(objectId)
         if object then
-            return SafeString(object.name) or ("物体 " .. objectId), ZoneName(object.zoneID) or zone, "object"
+            return SafeString(object.name) or (L["物体 "] .. objectId), ZoneName(object.zoneID) or zone, "object"
         end
     end
 
     local itemId = FirstId(startedBy and startedBy[3])
     if itemId then
         local itemName = SafeString(select(1, ItemInfo(itemId)))
-        return itemName or ("物品 " .. itemId), zone, "item"
+        return itemName or (L["物品 "] .. itemId), zone, "item"
     end
 
     return nil, zone, nil
@@ -899,7 +900,7 @@ function D:GetEndPlace(questId)
     if objectId then
         local object = self:GetObject(objectId)
         if object then
-            return SafeString(object.name) or ("物体 " .. objectId), ZoneName(object.zoneID) or zone, "object"
+            return SafeString(object.name) or (L["物体 "] .. objectId), ZoneName(object.zoneID) or zone, "object"
         end
     end
 
@@ -942,7 +943,7 @@ function D:GetQuestDetail(questId)
 
     local detail = {
         id = questId,
-        name = self:GetName(questId) or ("任务 " .. tostring(questId)),
+        name = self:GetName(questId) or (L["任务 "] .. tostring(questId)),
         level = self:GetLevel(questId),
         state = self:GetState(questId),
         zone = ZoneName(quest.zoneOrSort),

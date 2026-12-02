@@ -823,7 +823,7 @@ function T:Build(questId, panel, options)
         if type(extras) ~= "table" or #extras == 0 then return end
 
         for _, otherId in ipairs(extras) do
-            addDouble("  " .. F.DIM .. "•|r " .. QuestTitle(otherId), StateText(otherId))
+            addDouble("  " .. F.DIM .. "-|r " .. QuestTitle(otherId), StateText(otherId))
 
             local nextChain = D:BuildChain(otherId, 2)
             if #nextChain > 0 then
@@ -832,7 +832,7 @@ function T:Build(questId, panel, options)
                     if index > 2 then break end
                     names[#names + 1] = QuestTitle(id)
                 end
-                addLine("      " .. F.DIM .. "»|r " .. table.concat(names, F.DIM .. ",|r "), 1, 1, 1)
+                addLine("      " .. F.DIM .. ">|r " .. table.concat(names, F.DIM .. ",|r "), 1, 1, 1)
             end
 
             local prereqs = D:BuildPrerequisiteChain(otherId, 1)
@@ -842,7 +842,7 @@ function T:Build(questId, panel, options)
                     if index > 2 then break end
                     names[#names + 1] = QuestTitle(id)
                 end
-                addLine("      " .. F.DIM .. "«|r " .. table.concat(names, F.DIM .. ",|r "), 1, 1, 1)
+                addLine("      " .. F.DIM .. "<|r " .. table.concat(names, F.DIM .. ",|r "), 1, 1, 1)
             end
         end
         hasContent = true
@@ -925,7 +925,7 @@ function T:Build(questId, panel, options)
                 right = RewardShort(nextId)
                 if right ~= "" then right = F.DIM .. right .. "|r  " end
             end
-            addDouble("  " .. F.DIM .. "»|r " .. QuestTitle(nextId), right .. StateText(nextId))
+            addDouble("  " .. F.DIM .. ">|r " .. QuestTitle(nextId), right .. StateText(nextId))
         end
         if truncated and not shift then
             addLine(F.DIM .. "  " .. L.F("…（在世界地图上按住 %s 查看完整任务链）", ChainKeyLabel()) .. "|r")
@@ -942,7 +942,7 @@ function T:Build(questId, panel, options)
 
         addHeader(L["前置任务"])
         for _, preId in ipairs(prereqs) do
-            addDouble("  " .. F.DIM .. "«|r " .. QuestTitle(preId), StateText(preId))
+            addDouble("  " .. F.DIM .. "<|r " .. QuestTitle(preId), StateText(preId))
         end
     end)
 
@@ -1932,8 +1932,8 @@ function T:HintLogRightClick()
     if self.logHintAt and (now - self.logHintAt) < 60 then return end
     self.logHintAt = now
     self.logHintCount = (self.logHintCount or 0) + 1
-    QCT:Print("任务日志里 Shift+左键是「隐藏/显示任务」，留给 Questie。")
-    QCT:Print("  要看任务链：按住 |cffffff00Shift|r 悬停，|cffffff00松开 Shift 就弹窗|r。")
+    QCT:Print(L["任务日志里 Shift+左键是「隐藏/显示任务」，留给 Questie。"])
+    QCT:Print(L["  要看任务链：按住 |cffffff00Shift|r 悬停，|cffffff00松开 Shift 就弹窗|r。"])
 end
 
 ---按了任务日志快捷键却什么也没弹时，直接把「插件到底看到了什么」播报到聊天框。
@@ -2798,8 +2798,8 @@ function T:OnModifierChanged(viaKey, down)
                 -- 用的是「日志里选中的那条」而不是鼠标下这一行时，明说一句：
                 -- 不然玩家会以为 Alt 弹的是上次 Shift 看/点过的任务（1.5.24 实测反馈）。
                 if source and source:find("选中行", 1, true) then
-                    QCT:Print("用的是任务日志里选中的那条：#" .. tostring(questId)
-                        .. "（鼠标下没识别到行；点一下目标行再按 " .. QuestLogKeyLabel() .. "）")
+                    QCT:Print(L.F("用的是任务日志里选中的那条：#%s（鼠标下没识别到行；点一下目标行再按 %s）",
+                        tostring(questId), QuestLogKeyLabel()))
                 end
                 if not (QCT.Window and QCT.Window:IsShown() and QCT.Window.questId == questId) then
                     self:Hide()
