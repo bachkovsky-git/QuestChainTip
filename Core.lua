@@ -41,8 +41,9 @@ local DEFAULTS = {
     showPrereq = true,      -- 是否显示前置任务
     -- 地图图标上收掉 Questie 的提示框，只显示我们自己的面板（默认开，1.5.42 起）。
     -- 前提条件：我们自己的面板必须画出来了，才允许按掉它的框（见 Tooltip 里的 oursShown 判断）。
-    hideQuestieTip = true,
-    panelMode = "map",      -- 悬停面板：off=关闭 / map=仅世界地图（默认） / all=全部位置
+    -- Fork: off by default, the map keeps the stock tooltip (see mapPanelsOff migration below).
+    hideQuestieTip = false,
+    panelMode = "off",      -- 悬停面板：off=关闭（默认） / map=仅世界地图 / all=全部位置
     chainKey = "SHIFT",     -- 详情窗快捷键（世界地图）：SHIFT / CTRL / ALT / NONE / 任意键
     questLogKey = "ALT",    -- 任务日志快捷键：ALT / CTRL / NONE（Shift 留给原生的链接到聊天框）
     panelWidth = 380,       -- 悬停面板文本列宽（像素，240~560）
@@ -307,6 +308,15 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         if not QCT.db.hideQuestieTipOn then
             QCT.db.hideQuestieTipOn = true
             QCT.db.hideQuestieTip = true
+        end
+
+        -- Fork: hovering a quest on the map shows the stock tooltip, not our panels.
+        -- Runs once and after the upstream migrations above (they would switch the panels
+        -- back on); later the player can re-enable both in the options.
+        if not QCT.db.mapPanelsOff then
+            QCT.db.mapPanelsOff = true
+            QCT.db.panelMode = "off"
+            QCT.db.hideQuestieTip = false
         end
 
         if QCT.Log then QCT.Log:Init() end
